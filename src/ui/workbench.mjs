@@ -63,11 +63,15 @@ export function formatByteCount(value) {
   return `${(n / 1048576).toFixed(n % 1048576 ? 2 : 0)} MiB`;
 }
 
+const controlEvents = new WeakMap();
+function rememberControlEvent(el,event,listener) {
+  let events=controlEvents.get(el);if(!events){events=new Map();controlEvents.set(el,events);}events.set(event,listener);
+}
 function element(tag, attributes = {}, ...children) {
   const el = document.createElement(tag);
   for (const [key,value] of Object.entries(attributes)) {
     if (value == null) continue;
-    if (key === 'on') { for (const [event,listener] of Object.entries(value)) el.addEventListener(event,listener); }
+    if (key === 'on') { for (const [event,listener] of Object.entries(value)) {el.addEventListener(event,listener);rememberControlEvent(el,event,listener);} }
     else if (key === 'class') el.className = value;
     else if (key === 'text') el.textContent = String(value);
     else if (['value','checked','selected','disabled','hidden','readOnly','required','multiple','tabIndex','indeterminate'].includes(key)) el[key] = value;
@@ -122,6 +126,7 @@ export function mountWorkbench({onAction} = {}) {
   const abort = new AbortController();
   const timers = new Set();
   const host = byId('view-host');
+  const pageActionsNode=byId('page-actions'),pageActionsHome=pageActionsNode.parentElement;
   const dialogs = ['connection-dialog','authentication-dialog','credentials-dialog','editor-dialog','preview-dialog','confirm-dialog','help-dialog'].map(byId);
   const state = {
     view:'channels',query:'',channelFilter:'active',modeFilter:'all',page:0,pageSize:25,
@@ -150,15 +155,20 @@ export function mountWorkbench({onAction} = {}) {
   let writePreviewGeneration = 0;
   let refreshWritePreview = () => {};
   const inlineTables = new Map();
+  let renderDepth=0,inlineEditId=0,consumedPointerControl=null;
 
   document.querySelectorAll('[data-icon]').forEach(el=>{
     const name=el.getAttribute('data-icon');
     el.replaceChildren(...icon(name).childNodes);
   });
 
-  function listen(el,event,fn) { el.addEventListener(event,fn,{signal:abort.signal}); }
+  function listen(el,event,fn) { el.addEventListener(event,fn,{signal:abort.signal});rememberControlEvent(el,event,fn); }
 
-  async function invoke(type,payload={}) {
+  async function invoke(type,payload={},gridCommitted=false) {
+    if(!gridCommitted&&(state.inlineDraft||state.inlinePending)&&!['save-cell','navigate','cancel','clear-log'].includes(type)){
+      const result=await requestGridTransition({kind:'action',run:()=>invoke(type,payload,true)});
+      return result===false?{ok:false,error:'请先修正当前单元格。'}:result;
+    }
     try {
       if (typeof onAction !== 'function') throw new Error('应用控制器尚未就绪，操作未执行。');
       const result = await onAction(type,payload);
@@ -167,7 +177,7 @@ export function mountWorkbench({onAction} = {}) {
       // Authentication failures must never echo submitted credentials, even
       // if a controller or transport accidentally embeds them in an error.
       const message = type==='authenticate' ? '认证未完成，请检查设备密码与连接状态后重试。' : type==='change-credentials' ? '密码修改未完成，请检查输入并重新连接核对设备状态。' : error instanceof Error ? error.message : String(error);
-      toast(message,'error');
+      if(type!=='save-cell')toast(message,'error');
       return {ok:false,error:message};
     }
   }
@@ -201,8 +211,9 @@ export function mountWorkbench({onAction} = {}) {
         button('载入演示工作区',()=>invoke('demo'),{iconName:'channels',disabled:state.busy})):null);
   }
 
-  function navigate(view) {
+  function navigate(view,gridCommitted=false) {
     if (!(view in VIEW_META)) return;
+    if(!gridCommitted&&(state.inlineDraft||state.inlinePending))return requestGridTransition({kind:'action',run:()=>navigate(view,true)});
     state.view=view;
     state.settingsQuery='';
     closeNavigation();
@@ -230,6 +241,7 @@ export function mountWorkbench({onAction} = {}) {
 
   function renderChrome() {
     const {workspace:w,connection:c}=model;
+    document.body.dataset.view=state.view;document.body.dataset.workspace=w.mode;
     const fontView=state.view==='fonts';
     const meta=VIEW_META[state.view];
     byId('breadcrumb-current').textContent=meta[0];
@@ -249,6 +261,7 @@ export function mountWorkbench({onAction} = {}) {
     byId('connection-detail').textContent=c.state==='connected'
       ? [c.label||'设备',transport,c.version?`固件 ${c.version}`:'',c.passwordRequired?'设备要求认证':fontView?model.font.reason||'字库操作使用独立的读取基线':c.writable?'写入基线已就绪':c.reason||'读取并核对后可写入'].filter(Boolean).join(' · ')
       : c.reason||'可先导入备份，在本地编辑配置';
+    byId('connection-detail').title=byId('connection-detail').textContent;
     const modeText={empty:'没有工作区',demo:'演示数据',offline:'离线文件',device:'设备数据'}[w.mode]||'离线文件';
     byId('workspace-mode').textContent=fontView?'字库工具':modeText;
     byId('workspace-mode').className=`workspace-mode${!fontView&&w.mode==='demo'?' is-demo':!fontView&&w.mode==='device'?' is-device':''}`;
@@ -273,8 +286,8 @@ export function mountWorkbench({onAction} = {}) {
     byId('connect-button').disabled=state.busy||c.state==='connecting';
     byId('read-button').disabled=!connected||state.busy||Boolean(c.passwordRequired);
     byId('read-button').title=c.passwordRequired?'请先输入设备密码完成认证':'读取本次设备配置';
-    byId('write-button').disabled=state.busy||!hasWorkspace()||!Number(w.dirtyBytes||0);
-    byId('write-button').title=Number(w.dirtyBytes||0)?'审阅具体修改后再确认写入':'当前工作区没有待写入修改';
+    byId('write-button').disabled=state.busy||!hasWorkspace()||(!Number(w.dirtyBytes||0)&&!inlineChanged(state.inlineDraft));
+    byId('write-button').title=Number(w.dirtyBytes||0)||inlineChanged(state.inlineDraft)?'审阅具体修改后再确认写入':'当前工作区没有待写入修改';
     byId('import-button').disabled=state.busy;
     for(const id of ['import-button','read-button','write-button'])byId(id).hidden=fontView;
     byId('footer-status').textContent=fontView?'字库文件在本浏览器检查；写入前需审阅具体预览':w.mode==='demo'?'演示工作区未连接任何实机':w.dirtyBytes?`${Number(w.dirtyBytes).toLocaleString('zh-CN')} 字节修改尚未写入设备`:'修改先保存在工作区';
@@ -302,14 +315,30 @@ export function mountWorkbench({onAction} = {}) {
     }
   }
 
+  function gridControlChange(control,run) {
+    if(!control.isConnected)return false;
+    if((state.inlineDraft||state.inlinePending)&&control.closest('.grid-panel')){
+      const id=control.id,label=control.getAttribute('aria-label'),start=control.selectionStart,end=control.selectionEnd;
+      return requestGridTransition({kind:'action',run:()=>{
+        const result=run();
+        const replacement=id?document.getElementById(id):[...host.querySelectorAll('select')].find(item=>item.getAttribute('aria-label')===label);
+        replacement?.focus({preventScroll:true});if(replacement?.setSelectionRange&&start!=null)replacement.setSelectionRange(start,end);
+        return result;
+      }});
+    }
+    return run();
+  }
   function searchField(id,placeholder,value,onInput) {
-    return element('label',{class:'search-field'},icon('search'),element('span',{class:'sr-only'},placeholder),
-      element('input',{id,type:'search',placeholder,value,autocomplete:'off','data-preserve-focus':'true',on:{input:event=>onInput(event.target.value)}}));
+    const input=element('input',{id,type:'search',placeholder,value,autocomplete:'off','data-preserve-focus':'true'});
+    input.addEventListener('input',()=>{const next=input.value;void gridControlChange(input,()=>onInput(next));});
+    return element('label',{class:'search-field'},icon('search'),element('span',{class:'sr-only'},placeholder),input);
   }
 
   function selectControl(label,options,value,onChange,extra={}) {
-    const select=element('select',{class:'select-control','aria-label':label,value,on:{change:event=>onChange(event.target.value)},...extra});
-    for(const option of options) select.append(element('option',{value:option.value,selected:String(option.value)===String(value)},option.label));
+    const inline=Boolean(extra['data-inline-value']||extra['data-inline-tone-kind']);
+    const select=element('select',{class:'select-control','aria-label':label,value,...extra});
+    for(const option of options)select.append(element('option',{value:option.value,selected:String(option.value)===String(value)},option.label));
+    select.addEventListener('change',()=>{const next=select.value;if(inline)onChange(next);else void gridControlChange(select,()=>onChange(next));});
     return select;
   }
 
@@ -322,8 +351,8 @@ export function mountWorkbench({onAction} = {}) {
         selectControl('每页记录数',[25,50,100].map(n=>({value:n,label:`${n} 条/页`})),pageSize,onSize,{class:'select-control page-size'})));
   }
 
-  const commonChannelColumns=[['name','名称'],['rxMHz','接收 / MHz'],['txMHz','发射 / MHz（倒频前）'],['mode','模式'],['power','功率'],['bandwidth','带宽']];
-  const detailedChannelColumns=[['step','步进'],['rxTone','接收亚音'],['txTone','发射亚音'],['scanList','扫描列表'],['reverse','倒频'],['busyLockout','繁忙禁发'],['squelch','静噪']];
+  const commonChannelColumns=[['name','名称'],['rxMHz','接收 / MHz'],['txMHz','发射 / MHz（倒频前）'],['rxTone','接收亚音'],['txTone','发射亚音'],['mode','模式'],['power','功率'],['bandwidth','带宽'],['step','步进']];
+  const detailedChannelColumns=[['scanList','扫描列表'],['reverse','倒频'],['busyLockout','繁忙禁发'],['squelch','静噪']];
   const targetKey=target=>target&&typeof target==='object'?JSON.stringify(Object.keys(target).sort().map(key=>[key,target[key]])):'';
   const cellKey=(target,key)=>`${targetKey(target)}:${key}`;
   const copyCellValue=value=>value&&typeof value==='object'?{...value}:String(value??'');
@@ -339,23 +368,22 @@ export function mountWorkbench({onAction} = {}) {
     return Boolean(row?.editTarget&&field&&!field.disabled&&['text','select','tone'].includes(field.type)
       &&hasWorkspace()&&model.workspace.id&&Number.isSafeInteger(model.workspace.revision)&&!state.busy);
   }
+  function inlineChanged(draft) { return Boolean(draft&&JSON.stringify(draft.value)!==JSON.stringify(draft.originalValue)); }
+  function currentInline(draft) { return Boolean(draft&&state.inlineDraft===draft&&!draft.saving&&inlineContext(draft)); }
   function invalidateInline(message) {
+    const hadDraft=Boolean(state.inlineDraft||state.inlinePending);
     if(state.inlinePending)state.inlinePending.invalidated=true;
-    if(!state.inlineDraft)return;
-    state.inlineDraft=null;
-    if(message)toast(message,'warning');
+    state.inlinePending=null;state.inlineDraft=null;
+    if(hadDraft&&message)toast(message,'warning');
   }
   function syncInlineContext() {
-    const draft=state.inlineDraft;
-    if(!draft)return;
+    const draft=state.inlineDraft;if(!draft)return;
     const row=inlineRow(draft.target),field=inlineField(row,draft.key);
     if(inlineContext(draft)&&inlineAllowed(row,field))return;
-    const pending=state.inlinePending;
-    if(pending?.draft===draft&&model.workspace.id===draft.workspaceId&&model.workspace.revision!==draft.revision&&inlineAllowed(row,field)){
-      // save-cell synchronously renders the new revision before resolving.
-      // Its pending token may use the returned revision to continue Tab.
-      state.inlineDraft=null;return;
-    }
+    // The controller may synchronously publish the saved revision before its
+    // Promise resolves. Keep the frozen editor until the acknowledgement is
+    // checked; saving a value may itself remove the source from the table.
+    if(state.inlinePending?.draft===draft&&!state.busy&&hasWorkspace()&&model.workspace.id===draft.workspaceId)return;
     invalidateInline('工作区或编辑条件已变化，未保存的单元格草稿已失效，请重新编辑。');
   }
   function registerInlineTable(view,rows,columns,pageSize) {
@@ -376,107 +404,178 @@ export function mountWorkbench({onAction} = {}) {
       ||host.querySelector('[data-inline-tone-value]:not(:disabled)')||host.querySelector('[data-inline-tone-kind]');
     input?.focus({preventScroll:true});input?.scrollIntoView?.({block:'nearest',inline:'nearest'});
   }
-  function beginInline(target,key,view=state.view) {
+  function focusInlineCell(draft) {
+    if(draft)[...host.querySelectorAll('button[data-edit-key]')].find(control=>control.dataset.cellIdentity===cellKey(draft.target,draft.key))?.focus({preventScroll:true});
+  }
+  function openInline(target,key,view=state.view) {
     const row=inlineRow(target),field=inlineField(row,key);
-    if(!inlineAllowed(row,field)||state.inlinePending)return;
-    if(state.inlineDraft){
-      if(cellKey(state.inlineDraft.target,state.inlineDraft.key)===cellKey(target,key)){focusInline();return;}
-      state.inlineDraft.error='请先保存或取消当前单元格，再编辑另一格。';renderView();focusInline();return;
-    }
-    state.inlineDraft={target:{...target},key,view,label:field.label||key,value:copyCellValue(field.value),
-      workspaceId:model.workspace.id,revision:model.workspace.revision,error:'',saving:false};
-    renderView();focusInline(field.type==='tone'?'kind':'value');
+    if(!inlineAllowed(row,field)||state.inlinePending||state.view!==view)return false;
+    const table=inlineTables.get(view),entry=table?.cells.find(cell=>cell.identity===cellKey(target,key));
+    if(entry)setInlinePage(view,Math.floor(entry.rowIndex/table.pageSize));
+    state.inlineDraft={id:++inlineEditId,target:{...target},key,view,label:field.label||key,value:copyCellValue(field.value),
+      originalValue:copyCellValue(field.value),workspaceId:model.workspace.id,revision:model.workspace.revision,error:'',saving:false,composing:false};
+    renderView();focusInline(field.type==='tone'?'kind':'value');return true;
   }
-  function cancelInline() {
-    if(state.inlinePending)return;
-    const draft=state.inlineDraft;state.inlineDraft=null;renderView();
-    if(draft)[...host.querySelectorAll('button[data-edit-key]')].find(button=>button.dataset.cellIdentity===cellKey(draft.target,draft.key))?.focus({preventScroll:true});
+  function beginInline(target,key,view=state.view) {
+    if(state.inlineDraft&&!state.inlinePending&&cellKey(state.inlineDraft.target,state.inlineDraft.key)===cellKey(target,key)){focusInline();return;}
+    return requestGridTransition({kind:'cell',target:{...target},key,view});
   }
-  async function saveInline({direction=0}={}) {
-    const draft=state.inlineDraft;
-    if(!inlineContext(draft)||state.inlinePending)return false;
-    const row=inlineRow(draft.target),field=inlineField(row,draft.key);
-    if(!inlineAllowed(row,field)){syncInlineContext();renderView();return false;}
+  function cancelInline(source=state.inlineDraft) {
+    if(!source||source!==state.inlineDraft||state.inlinePending)return;
+    state.inlineDraft=null;renderChrome();renderView();focusInlineCell(source);
+  }
+  function moveIntent(draft,direction,axis='cell') {
     const sequence=inlineTables.get(draft.view)?.cells||[],index=sequence.findIndex(cell=>cell.identity===cellKey(draft.target,draft.key));
-    const candidates=direction>0?sequence.slice(index+1):direction<0?sequence.slice(0,index).reverse():[];
-    const token={draft,invalidated:false,candidates,view:state.view};state.inlinePending=token;draft.saving=true;draft.error='';renderView();
-    const response=await invoke('save-cell',{target:{...draft.target},key:draft.key,value:copyCellValue(draft.value),workspaceId:draft.workspaceId,revision:draft.revision});
-    if(state.inlinePending!==token)return false;
-    state.inlinePending=null;
-    if(!response.ok){
-      if(!token.invalidated&&inlineContext(draft)){
-        draft.saving=false;draft.error=response.error||'保存未完成，请检查输入后重试。';state.inlineDraft=draft;renderView();focusInline();
-      }
-      return false;
+    const candidates=direction>0?sequence.slice(index+1):sequence.slice(0,index).reverse();
+    return {kind:'move',view:draft.view,candidates:axis==='row'?candidates.filter(cell=>cell.key===draft.key):candidates};
+  }
+  function performGridIntent(intent,source) {
+    if(!intent||intent.kind==='close'){if(intent?.focus!==false)focusInlineCell(source);return true;}
+    if(intent.kind==='action')return intent.run();
+    if(intent.kind==='cell'||intent.kind==='stay')return openInline(intent.target,intent.key,intent.view);
+    if(intent.kind==='move'){
+      const table=inlineTables.get(intent.view),next=intent.candidates.map(candidate=>table?.cells.find(cell=>cell.identity===candidate.identity)).find(Boolean);
+      if(next)return openInline(next.target,next.key,intent.view);
+      focusInlineCell(source);return true;
     }
-    if(state.inlineDraft===draft)state.inlineDraft=null;
-    renderView();
-    const result=response.result,returnedContext=!result||typeof result!=='object'
-      ||(result.workspaceId===model.workspace.id&&result.revision===model.workspace.revision);
-    if(token.invalidated||state.busy||model.workspace.id!==draft.workspaceId||!returnedContext||state.view!==token.view)return true;
-    const table=inlineTables.get(draft.view),next=token.candidates.map(candidate=>table?.cells.find(cell=>cell.identity===candidate.identity)).find(Boolean);
-    if(next){setInlinePage(draft.view,Math.floor(next.rowIndex/table.pageSize));beginInline(next.target,next.key,draft.view);}
-    else [...host.querySelectorAll('button[data-edit-key]')].find(button=>button.dataset.cellIdentity===cellKey(draft.target,draft.key))?.focus({preventScroll:true});
     return true;
+  }
+  function intentPriority(intent){return !intent||intent.kind==='close'?0:intent.kind==='stay'?1:2;}
+  function requestGridTransition(intent={kind:'close'},source) {
+    const pending=state.inlinePending,draft=state.inlineDraft;
+    // Events from detached editors cannot submit a different, newer draft.
+    if(source&&source!==draft&&source!==pending?.draft)return Promise.resolve(false);
+    if(pending){
+      if(intentPriority(intent)>=intentPriority(pending.nextIntent))pending.nextIntent=intent;
+      return pending.promise;
+    }
+    if(!draft)return Promise.resolve(performGridIntent(intent));
+    if(!inlineContext(draft))return Promise.resolve(false);
+    if(draft.composing){draft.afterComposition=intent;return Promise.resolve(false);}
+    if(!inlineChanged(draft)){
+      state.inlineDraft=null;renderChrome();renderView();return Promise.resolve(performGridIntent(intent,draft));
+    }
+    const row=inlineRow(draft.target),field=inlineField(row,draft.key);
+    if(!inlineAllowed(row,field)){syncInlineContext();renderView();return Promise.resolve(false);}
+    const token={draft,invalidated:false,nextIntent:intent,view:state.view,promise:null};
+    state.inlinePending=token;draft.saving=true;draft.error='';
+    host.querySelectorAll('[data-inline-editor] input,[data-inline-editor] select').forEach(control=>{control.disabled=true;});
+    updateGridStatus();
+    token.promise=(async()=>{
+      const response=await invoke('save-cell',{target:{...draft.target},key:draft.key,value:copyCellValue(draft.value),workspaceId:draft.workspaceId,revision:draft.revision},true);
+      if(state.inlinePending!==token)return false;
+      state.inlinePending=null;
+      const result=response.result,ack=result&&typeof result==='object'&&result.workspaceId===model.workspace.id&&result.revision===model.workspace.revision;
+      if(!response.ok){
+        if(!token.invalidated&&inlineContext(draft)){
+          draft.saving=false;draft.error=response.error||'保存未完成，请检查输入后重试。';state.inlineDraft=draft;
+          renderChrome();renderView();focusInline();
+        }else{state.inlineDraft=null;renderChrome();renderView();}
+        return false;
+      }
+      state.inlineDraft=null;renderChrome();renderView();
+      if(token.invalidated||state.busy||model.workspace.id!==draft.workspaceId||!ack||state.view!==token.view)return false;
+      return performGridIntent(token.nextIntent,draft);
+    })();
+    return token.promise;
+  }
+  function saveInline({direction=0,axis='cell',stay=false}={},source=state.inlineDraft) {
+    if(!source||source!==state.inlineDraft)return Promise.resolve(false);
+    const intent=direction?moveIntent(source,direction,axis):stay?{kind:'stay',target:source.target,key:source.key,view:source.view}:{kind:'close'};
+    return requestGridTransition(intent,source);
+  }
+  function changedInline(draft) {
+    if(!currentInline(draft))return;
+    draft.error='';host.querySelectorAll('[data-inline-editor] [aria-invalid]').forEach(control=>{control.removeAttribute('aria-invalid');control.setAttribute('aria-describedby','inline-cell-help');});updateGridStatus();
+    // Keep the first edit's preview and undo entries usable before it has
+    // become a workspace transaction. Both routes still flush and validate.
+    byId('write-button').disabled=state.busy||!hasWorkspace()||(!Number(model.workspace.dirtyBytes||0)&&!inlineChanged(draft));
+    const undo=host.querySelector('[data-grid-undo]');if(undo)undo.disabled=state.busy||(!model.workspace.canUndo&&!inlineChanged(draft));
   }
   function inlineEditor(draft,field) {
     const editor=element('form',{class:'inline-cell-editor','data-inline-editor':'true','data-edit-key':draft.key,
       'data-record-target':JSON.stringify(draft.target),'aria-label':`${field.label||field.key}行内编辑`});
-    const helpId='inline-cell-help',errorId='inline-cell-error';
     const common={class:'inline-input','data-preserve-focus':'true',disabled:draft.saving,autocomplete:'off',
-      'aria-describedby':`${helpId}${draft.error?` ${errorId}`:''}`,'aria-invalid':draft.error?'true':null};
+      'aria-describedby':`inline-cell-help${draft.error?' inline-cell-error':''}`,'aria-invalid':draft.error?'true':null};
     if(field.type==='tone'){
       const tone=draft.value,kind=String(tone.kind??'0');
       const options=field.options?.length?field.options:[{value:'0',label:'关闭'},{value:'1',label:'CTCSS'},{value:'2',label:'DCS 正码'},{value:'3',label:'DCS 反码'},{value:'4',label:'U23'},{value:'5',label:'U24'}];
       const type=selectControl(`${field.label}类型`,options,kind,()=>{}, {...common,id:'inline-tone-kind','data-inline-tone-kind':'true'});
       const input=element('input',{...common,id:'inline-tone-value','data-inline-tone-value':'true',type:'text',value:String(tone.value??''),
         'aria-label':`${field.label}数值`,inputmode:kind==='1'?'decimal':'numeric',disabled:draft.saving||kind==='0'});
-      const hint=element('p',{class:'inline-cell-help',id:helpId});
-      const updateHelp=()=>{hint.textContent=String(tone.kind)==='0'?'关闭亚音时不使用数值。':String(tone.kind)==='1'?'CTCSS 填 Hz，例如 88.5。':['2','3'].includes(String(tone.kind))?'DCS 填八进制码，例如 023。':'U23 / U24 填十进制原始值。';};
-      type.addEventListener('change',()=>{tone.kind=type.value;input.disabled=draft.saving||type.value==='0';input.inputMode=type.value==='1'?'decimal':'numeric';updateHelp();});
-      input.addEventListener('input',()=>{tone.value=input.value;});updateHelp();
-      editor.append(element('div',{class:'inline-tone-controls'},type,input),hint);
+      type.addEventListener('change',()=>{
+        if(!currentInline(draft)||!editor.isConnected)return;
+        tone.kind=type.value;input.disabled=type.value==='0';input.inputMode=type.value==='1'?'decimal':'numeric';
+        if(type.value==='0')tone.value='0';changedInline(draft);
+        if(type.value==='0')void saveInline({stay:true},draft);else input.focus();
+      });
+      input.addEventListener('input',()=>{if(currentInline(draft)&&editor.isConnected){tone.value=input.value;changedInline(draft);}});
+      editor.append(element('div',{class:'inline-tone-controls'},type,input));
     }else{
       let input;
       if(field.type==='select'){
         const options=[...(field.options||[])];
         if(!options.some(option=>String(option.value)===String(draft.value)))options.unshift({value:draft.value,label:`保留原值 ${draft.value}`});
-        input=selectControl(field.label||field.key,options,draft.value,value=>{draft.value=value;},{...common,id:'inline-cell-value','data-inline-value':'true'});
+        input=selectControl(field.label||field.key,options,draft.value,value=>{
+          if(!currentInline(draft)||!editor.isConnected)return;draft.value=value;changedInline(draft);void saveInline({stay:true},draft);
+        },{...common,id:'inline-cell-value','data-inline-value':'true'});
       }else input=element('input',{...common,id:'inline-cell-value','data-inline-value':'true',type:'text',value:draft.value,
-        'aria-label':field.label||field.key,inputmode:field.inputMode,maxlength:field.maxLength,on:{input:event=>{draft.value=event.target.value;}}});
-      editor.append(input,element('p',{class:'inline-cell-help',id:helpId},field.help||'Enter 保存 · Escape 取消 · Tab 保存并编辑下一格'));
+        'aria-label':field.label||field.key,inputmode:field.inputMode,maxlength:field.maxLength,on:{input:event=>{
+          if(currentInline(draft)&&editor.isConnected){draft.value=event.target.value;changedInline(draft);}
+        }}});
+      editor.append(input);
     }
-    if(draft.error)editor.append(element('p',{id:errorId,class:'inline-cell-error','data-inline-error':'true',role:'alert'},draft.error));
-    const save=button(draft.saving?'保存中':'保存',()=>saveInline(),{small:true,tone:'primary',disabled:draft.saving});save.dataset.inlineSave='true';
-    const cancel=button('取消',cancelInline,{small:true,tone:'quiet',disabled:draft.saving});cancel.dataset.inlineCancel='true';
-    editor.append(element('div',{class:'inline-cell-actions'},save,cancel));
-    editor.addEventListener('submit',event=>{event.preventDefault();void saveInline();});
+    editor.addEventListener('compositionstart',()=>{if(currentInline(draft))draft.composing=true;});
+    editor.addEventListener('compositionend',()=>{
+      if(!currentInline(draft)||!editor.isConnected)return;draft.composing=false;
+      const next=draft.afterComposition;delete draft.afterComposition;
+      if(next){const timer=setTimeout(()=>{timers.delete(timer);if(currentInline(draft))void requestGridTransition(next,draft);},0);timers.add(timer);}
+    });
+    editor.addEventListener('focusout',event=>{
+      if(renderDepth||!editor.isConnected||!currentInline(draft)||editor.contains(event.relatedTarget)
+        ||event.relatedTarget?.closest?.('.grid-edit-actions')||event.relatedTarget?.closest?.('.grid-toolbar, .table-footer')?.contains(event.relatedTarget))return;
+      // Pointer targets with data consequences are captured before blur. This
+      // fallback handles leaving the grid with the keyboard or a blank click.
+      void requestGridTransition({kind:'close',focus:false},draft);
+    });
+    editor.addEventListener('submit',event=>{event.preventDefault();void saveInline({},draft);});
     editor.addEventListener('keydown',event=>{
-      if(event.isComposing||event.keyCode===229||draft.saving)return;
-      if(event.key==='Escape'){event.preventDefault();cancelInline();}
-      else if(event.key==='Enter'&&event.target.matches('[data-inline-value], [data-inline-tone-kind], [data-inline-tone-value]')){event.preventDefault();void saveInline();}
-      else if(event.key==='Tab'&&(event.target.matches('[data-inline-value]')||event.target.matches('[data-inline-tone-value]')&&!event.shiftKey
+      if(event.isComposing||event.keyCode===229||!currentInline(draft))return;
+      if(event.key==='Escape'){event.preventDefault();cancelInline(draft);}
+      else if(event.key==='Enter'&&event.target.matches('[data-inline-value], [data-inline-tone-kind], [data-inline-tone-value]')){
+        event.preventDefault();void saveInline({direction:event.shiftKey?-1:1,axis:'row'},draft);
+      }else if(event.key==='Tab'&&(event.target.matches('[data-inline-value]')||event.target.matches('[data-inline-tone-value]')&&!event.shiftKey
         ||event.target.matches('[data-inline-tone-kind]')&&(event.shiftKey||String(draft.value.kind)==='0'))){
-        event.preventDefault();void saveInline({direction:event.shiftKey?-1:1});
+        event.preventDefault();void saveInline({direction:event.shiftKey?-1:1},draft);
       }
     });
     return editor;
   }
   function inlineCell(row,key,fallback,{className=''}={}) {
-    const field=inlineField(row,key),cell=element('td',{class:className});
+    const field=inlineField(row,key),cell=element('td',{class:className,'data-column':key});
     if(!row.editTarget||!field||!['text','select','tone'].includes(field.type)||field.disabled){cell.append(fallback);if(field?.help)cell.title=field.help;return cell;}
     const identity=cellKey(row.editTarget,key),draft=state.inlineDraft;
     cell.classList.add('inline-cell');
     if(draft&&identity===cellKey(draft.target,draft.key)&&state.view===draft.view){cell.classList.add('is-editing');cell.append(inlineEditor(draft,field));}
     else cell.append(element('button',{type:'button',class:'inline-cell-open','data-edit-key':key,'data-record-target':JSON.stringify(row.editTarget),
-      'data-cell-identity':identity,disabled:!inlineAllowed(row,field)||Boolean(state.inlinePending),
+      'data-cell-identity':identity,disabled:!inlineAllowed(row,field),
       'aria-label':`编辑${field.label||key} · ${row.name||numberOf(row)}`,title:field.help||'点击编辑；修改只保存在本地工作区',
       on:{click:()=>beginInline(row.editTarget,key)}},field.display!==undefined?display(field.display,'—'):fallback));
     return cell;
   }
   function inlineHint() {
-    return element('div',{class:'notice-line inline-edit-hint'},icon('edit'),element('span',{},'点击单元格编辑；Enter 保存，Escape 取消，Tab 连续编辑。修改只保存在本地工作区，写入设备仍需单独预览和确认。'));
+    const draft=state.inlineDraft||state.inlinePending?.draft,status=element('div',{class:'grid-edit-status inline-edit-hint','aria-label':'表格编辑状态'});
+    if(!draft)return element('div',{class:'grid-edit-status inline-edit-hint'},element('span',{class:'grid-edit-message'},'本地编辑 · 点击输入 · Enter 下一行 · Tab 下一格 · Esc 取消'));
+    const field=inlineField(inlineRow(draft.target),draft.key),kind=String(draft.value?.kind??'0');
+    const help=field?.type==='tone'?kind==='0'?'关闭亚音':kind==='1'?'CTCSS：Hz，如 88.5':['2','3'].includes(kind)?'DCS：八进制，如 023':'U23 / U24：十进制原始值':field?.help||'输入后失焦保存；Enter 下一行，Tab 下一格';
+    status.append(element('div',{class:'grid-edit-message'},element('strong',{},`${draft.label} · `),element('span',{id:'inline-cell-help',title:help},help),
+      draft.error?element('span',{id:'inline-cell-error',class:'inline-cell-error','data-inline-error':'true',role:'alert',title:draft.error},draft.error):null));
+    const saving=Boolean(state.inlinePending||draft.saving);
+    const save=button(saving?'保存中':'保存',()=>saveInline({},draft),{small:true,tone:'primary',disabled:saving});save.dataset.inlineSave='true';
+    const cancel=button('取消',()=>cancelInline(draft),{small:true,tone:'quiet',disabled:saving});cancel.dataset.inlineCancel='true';
+    status.append(element('div',{class:'grid-edit-actions'},save,cancel));return status;
   }
+  function updateGridStatus(){host.querySelector('.grid-edit-status')?.replaceWith(inlineHint());}
   function columnSwitch(view) {
     return element('div',{class:'column-switch',role:'group','aria-label':'表格列显示'},...['common','detailed'].map(mode=>element('button',{
       type:'button','data-column-mode':mode,'aria-pressed':String(state.columnMode[view]===mode),class:state.columnMode[view]===mode?'is-active':'',
@@ -496,14 +595,14 @@ export function mountWorkbench({onAction} = {}) {
   }
   function hiddenInlineDraft() {
     const draft=state.inlineDraft;if(!draft||host.querySelector('[data-inline-editor]'))return;
-    host.prepend(element('section',{class:'inline-draft-banner',role:'status','aria-label':'保留的单元格草稿'},
-      element('div',{},element('strong',{},`${draft.label}的未保存草稿已保留`),element('p',{},draft.error||'当前筛选、分页或视图隐藏了正在编辑的单元格。')),
-      element('div',{class:'inline-draft-actions'},button('返回编辑位置',revealInline,{small:true,disabled:draft.saving}),
-        button('保存草稿',()=>saveInline(),{small:true,tone:'primary',disabled:draft.saving}),button('取消草稿',cancelInline,{small:true,disabled:draft.saving}))));
+    let status=host.querySelector('.grid-edit-status');
+    if(!status){status=inlineHint();host.prepend(status);}
+    status.setAttribute('aria-label','保留的单元格草稿');
+    status.querySelector('.grid-edit-actions')?.prepend(button('返回编辑位置',revealInline,{small:true,disabled:draft.saving}));
   }
 
   function renderChannels() {
-    if(!hasWorkspace())return element('section',{class:'panel'},emptyState());
+    if(!hasWorkspace())return element('section',{class:'panel grid-panel'},element('div',{class:'grid-toolbar'},element('div',{class:'grid-action-row'},pageActionsNode)),emptyState());
     const all=model.channels||[];
     let rows=all.filter(row=>state.channelFilter==='all'||(state.channelFilter==='active'?active(row):!active(row)));
     if(state.modeFilter!=='all')rows=rows.filter(row=>String(row.mode)===state.modeFilter);
@@ -519,62 +618,65 @@ export function mountWorkbench({onAction} = {}) {
     const visible=rows.slice(state.page*state.pageSize,(state.page+1)*state.pageSize);
     const columns=[['number','编号'],...commonChannelColumns.map(([key,label])=>[key,key==='name'?'信道名称':label]),...(state.columnMode.channels==='detailed'?detailedChannelColumns:[])];
     registerInlineTable('channels',rows,columns,state.pageSize);
-    const panel=element('section',{class:'panel'});
+    const panel=element('section',{class:'panel grid-panel'}),toolbar=element('div',{class:'grid-toolbar'});
     const modes=[...new Set(all.filter(active).map(row=>row.mode).filter(Boolean))];
-    panel.append(element('div',{class:'toolbar'},
+    toolbar.append(element('div',{class:'grid-search-row'},
       element('div',{class:'toolbar-left'},searchField('channel-search','搜索名称、频率或编号',state.query,value=>{state.query=value;state.page=0;renderView();})),
-      element('div',{class:'toolbar-right'},element('span',{class:'filter-label'},'筛选'),
+      element('div',{class:'toolbar-right'},
         selectControl('信道使用状态',[{value:'active',label:'已使用信道'},{value:'all',label:'所有信道'},{value:'empty',label:'空信道'}],state.channelFilter,value=>{state.channelFilter=value;state.page=0;renderView();}),
         selectControl('调制模式',[{value:'all',label:'全部模式'},...modes.map(mode=>({value:mode,label:mode}))],state.modeFilter,value=>{state.modeFilter=value;state.page=0;renderView();}),columnSwitch('channels'))));
     const selectedVisible=visible.filter(row=>state.selected.has(row.index)).length,selectedFiltered=rows.filter(row=>state.selected.has(row.index)).length;
     const hiddenSelection=state.selected.size-selectedVisible;
-    if(state.selected.size)panel.append(element('div',{class:'selection-toolbar'},element('span',{role:'status','aria-label':'所选信道范围'},
-      `已选择 ${state.selected.size} 个信道 · 当前页 ${selectedVisible} · 其他页 ${selectedFiltered-selectedVisible} · 筛选外 ${state.selected.size-selectedFiltered}`),
-      element('div',{},button('取消选择',()=>{state.selected.clear();renderView();},{tone:'quiet',small:true}),
-        hiddenSelection?button('取消不可见选择',()=>{const shown=new Set(visible.map(row=>row.index));for(const index of state.selected)if(!shown.has(index))state.selected.delete(index);renderView();},{small:true,disabled:state.busy}):null,
-        button('复制',()=>invoke('copy-channels',{indexes:[...state.selected]}),{small:true,disabled:state.busy}),
-        button('剪切',()=>invoke('copy-channels',{indexes:[...state.selected],cut:true}),{small:true,disabled:state.busy}),
-        button('移动',()=>invoke('channel-tool',{operation:'move',indexes:[...state.selected]}),{small:true,disabled:state.busy}),
-        button('排序存储',()=>invoke('channel-tool',{operation:'sort',indexes:[...state.selected]}),{small:true,disabled:state.busy}),
-        button('批量参数',()=>invoke('channel-tool',{operation:'batch',indexes:[...state.selected]}),{small:true,disabled:state.busy}),
-        button('清空所选',()=>invoke('delete-channels',{indexes:[...state.selected]}),{tone:'danger-outline',small:true,iconName:'trash',disabled:state.busy})),
-      hiddenSelection?element('p',{class:'selection-scope-note'},'批量操作会作用于全部已选信道，包括其他页和筛选外的记录。'):null));
-    panel.append(element('div',{class:'toolbar'},element('div',{class:'toolbar-left'},
+    const noSelection=state.busy||!state.selected.size;
+    const more=element('details',{class:'grid-more-actions'},element('summary',{},'更多'),element('div',{class:'grid-more-menu'},
+      button('移动',()=>invoke('channel-tool',{operation:'move',indexes:[...state.selected]}),{small:true,disabled:noSelection}),
+      button('排序存储',()=>invoke('channel-tool',{operation:'sort',indexes:[...state.selected]}),{small:true,disabled:noSelection}),
+      button('按步进生成',()=>invoke('channel-tool',{operation:'generate',indexes:[...state.selected]}),{small:true,disabled:state.busy}),
       button('选择全部筛选结果',()=>{for(const row of rows)state.selected.add(row.index);renderView();},{small:true,disabled:state.busy||!rows.length||rows.every(row=>state.selected.has(row.index))}),
+      button('取消选择',()=>{state.selected.clear();renderView();},{small:true,disabled:noSelection}),
+      button('取消不可见选择',()=>{const shown=new Set(visible.map(row=>row.index));for(const index of state.selected)if(!shown.has(index))state.selected.delete(index);renderView();},{small:true,disabled:state.busy||!hiddenSelection})));
+    const undo=button('撤销',()=>invoke('undo'),{small:true,disabled:state.busy||(!model.workspace.canUndo&&!inlineChanged(state.inlineDraft))});undo.dataset.gridUndo='true';
+    toolbar.append(element('div',{class:'grid-action-row'},pageActionsNode,
+      button('复制',()=>invoke('copy-channels',{indexes:[...state.selected]}),{small:true,disabled:noSelection}),
+      button('剪切',()=>invoke('copy-channels',{indexes:[...state.selected],cut:true}),{small:true,disabled:noSelection}),
       button(`粘贴${model.workspace.clipboardCount?` ${model.workspace.clipboardCount} 个信道`:''}`,()=>invoke('channel-tool',{operation:'paste',indexes:[...state.selected]}),{small:true,disabled:state.busy||!model.workspace.clipboardCount}),
-      button('按步进生成',()=>invoke('channel-tool',{operation:'generate',indexes:[...state.selected]}),{small:true,disabled:state.busy})),
-      element('div',{class:'toolbar-right'},button('撤销',()=>invoke('undo'),{small:true,disabled:state.busy||!model.workspace.canUndo}),
-        button('重做',()=>invoke('redo'),{small:true,disabled:state.busy||!model.workspace.canRedo}))));
+      button('批量参数',()=>invoke('channel-tool',{operation:'batch',indexes:[...state.selected]}),{small:true,disabled:noSelection}),
+      button('清空所选',()=>invoke('delete-channels',{indexes:[...state.selected]}),{tone:'danger-outline',small:true,iconName:'trash',disabled:noSelection}),
+      undo,
+      button('重做',()=>invoke('redo'),{small:true,disabled:state.busy||!model.workspace.canRedo}),more,
+      element('span',{class:'grid-selection-summary',role:'status','aria-label':'所选信道范围',title:hiddenSelection?'批量操作包括其他页和筛选外的记录。':'批量操作作用于全部已选信道。'},
+        `已选择 ${state.selected.size} 个信道 · 当前页 ${selectedVisible} · 其他页 ${selectedFiltered-selectedVisible} · 筛选外 ${state.selected.size-selectedFiltered}`)));
+    panel.append(toolbar);
     const pageChecked=visible.length>0&&visible.every(row=>state.selected.has(row.index));
     const selectAll=element('input',{type:'checkbox',checked:pageChecked,disabled:state.busy,indeterminate:!pageChecked&&visible.some(row=>state.selected.has(row.index)),'aria-label':'选择本页所有信道',on:{change:event=>{
       visible.forEach(row=>event.target.checked?state.selected.add(row.index):state.selected.delete(row.index));renderView();
     }}});
-    const head=element('tr',{},element('th',{class:'cell-check',scope:'col'},selectAll));
-    for(const [field,label]of columns)head.append(element('th',{scope:'col',class:field==='number'?'cell-number':''},element('button',{type:'button',class:`table-sort${state.sort.key===field?' is-sorted':''}`,title:`按${label}排序`,on:{click:()=>{
+    const head=element('tr',{},element('th',{class:'cell-check',scope:'col','data-column':'selection'},selectAll));
+    for(const [field,label]of columns)head.append(element('th',{scope:'col','data-column':field,class:field==='number'?'cell-number':''},element('button',{type:'button',class:`table-sort${state.sort.key===field?' is-sorted':''}`,title:`按${label}排序`,on:{click:()=>{
       state.sort={key:field,direction:state.sort.key===field?-state.sort.direction:1};renderView();
     }}},label,icon('sort'))));
-    head.append(element('th',{scope:'col',class:'cell-actions'},element('span',{class:'sr-only'},'操作')));
+    head.append(element('th',{scope:'col',class:'cell-actions','data-column':'actions'},element('span',{class:'sr-only'},'操作')));
     const body=element('tbody');
     for(const row of visible){
       const tr=element('tr',{class:[state.selected.has(row.index)?'is-selected':'',!active(row)?'is-empty':'',row.modified?'is-modified':''].filter(Boolean).join(' ')});
-      tr.append(element('td',{class:'cell-check'},element('input',{type:'checkbox',checked:state.selected.has(row.index),disabled:state.busy,'aria-label':`选择信道 ${numberOf(row)}`,on:{change:event=>{event.target.checked?state.selected.add(row.index):state.selected.delete(row.index);renderView();}}})));
+      tr.append(element('td',{class:'cell-check','data-column':'selection'},element('input',{type:'checkbox',checked:state.selected.has(row.index),disabled:state.busy,'aria-label':`选择信道 ${numberOf(row)}`,on:{change:event=>{event.target.checked?state.selected.add(row.index):state.selected.delete(row.index);renderView();}}})));
       for(const [key]of columns){
         const className=key==='number'?'cell-number mono':key==='name'?'cell-name':['rxMHz','txMHz'].includes(key)?'cell-frequency':'';
         const fallback=key==='number'?numberOf(row):key==='name'?active(row)?display(row.name,'未命名'):element('span',{class:'empty-value'},'空信道')
           :active(row)?key==='mode'?pill(display(row.mode),'blue'):display(row[key]):'—';
         tr.append(inlineCell(row,key,fallback,{className}));
       }
-      tr.append(element('td',{class:'cell-actions'},iconButton('edit',`编辑信道 ${numberOf(row)}`,()=>invoke('edit-channel',{record:row,index:row.index}),state.busy)));
+      tr.append(element('td',{class:'cell-actions','data-column':'actions'},iconButton('edit',`编辑信道 ${numberOf(row)}`,()=>invoke('edit-channel',{record:row,index:row.index}),state.busy)));
       body.append(tr);
     }
-    panel.append(inlineHint(),element('div',{class:'table-wrap inline-table-wrap','data-inline-table':'channels'},element('table',{class:'data-table inline-data-table channel-data-table'},element('thead',{},head),body)));
+    panel.append(element('div',{class:'table-wrap inline-table-wrap','data-inline-table':'channels'},element('table',{class:`data-table inline-data-table channel-data-table${state.columnMode.channels==='detailed'?' is-detailed':''}`,'data-grid-kind':'channels'},element('thead',{},head),body)));
     if(!visible.length)panel.append(element('div',{class:'no-matches'},query?'没有匹配的信道，请调整搜索条件。':'当前筛选没有记录，可切换为所有信道。'));
-    panel.append(tableFooter({total:rows.length,page:state.page,pageSize:state.pageSize,totalSlots:all.length,onPage:value=>{state.page=value;renderView();},onSize:value=>{state.pageSize=Number(value);state.page=0;renderView();}}));
+    panel.append(inlineHint(),tableFooter({total:rows.length,page:state.page,pageSize:state.pageSize,totalSlots:all.length,onPage:value=>{state.page=value;renderView();},onSize:value=>{state.pageSize=Number(value);state.page=0;renderView();}}));
     return panel;
   }
 
   function renderRadio(chip) {
-    if(!hasWorkspace())return element('section',{class:'panel'},emptyState({iconName:'radio',title:'载入广播存台数据',message:'导入 K10 Pro 备份或读取设备后，在这里管理对应接收芯片的存台。'}));
+    if(!hasWorkspace())return element('section',{class:'panel grid-panel'},element('div',{class:'grid-toolbar'},element('div',{class:'grid-action-row'},pageActionsNode)),emptyState({iconName:'radio',title:'载入广播存台数据',message:'导入备份或读取设备后编辑存台。'}));
     const all=model.radio?.[chip]||[];
     const bands=[...new Set(all.map(row=>row.band).filter(Boolean))];
     let rows=all;
@@ -585,27 +687,28 @@ export function mountWorkbench({onAction} = {}) {
     state.radioPages[chip]=Math.min(state.radioPages[chip],Math.max(0,Math.ceil(rows.length/pageSize)-1));
     const page=state.radioPages[chip],visible=rows.slice(page*pageSize,(page+1)*pageSize);
     registerInlineTable(chip,rows,[['frequency'],['mode'],...(chip==='si4732'?[['bfo']]:[])],pageSize);
-    const panel=element('section',{class:'panel radio-panel'});
-    panel.append(element('div',{class:'chip-tabs'},...['si4732','bk1080'].map(name=>element('button',{type:'button',class:`chip-tab${chip===name?' is-active':''}`,on:{click:()=>navigate(name)}},name==='si4732'?'Si4732 · 多波段':'BK1080 · FM'))));
-    panel.append(element('div',{class:'toolbar'},element('div',{class:'toolbar-left'},searchField(`radio-search-${chip}`,'搜索存台、频率或波段',state.radioQueries[chip],value=>{state.radioQueries[chip]=value;state.radioPages[chip]=0;renderView();})),
-      element('div',{class:'toolbar-right'},element('span',{class:'toolbar-count'},`${all.filter(active).length} 个有效记录`),selectControl('广播波段',[{value:'all',label:'全部波段'},...bands.map(band=>({value:band,label:String(band).toUpperCase()}))],state.radioBands[chip],value=>{state.radioBands[chip]=value;state.radioPages[chip]=0;renderView();}))));
-    const headings=['编号','波段','名称','频率','模式',...(chip==='si4732'?['BFO / Hz']:[]),'状态','操作'];
-    const head=element('tr',{},...headings.map((label,index)=>element('th',{scope:'col',class:index===0?'cell-number':''},label)));
+    const panel=element('section',{class:'panel radio-panel grid-panel'});
+    panel.append(element('div',{class:'grid-toolbar'},element('div',{class:'grid-search-row'},
+      element('div',{class:'chip-tabs'},...['si4732','bk1080'].map(name=>element('button',{type:'button',class:`chip-tab${chip===name?' is-active':''}`,on:{click:()=>navigate(name)}},name==='si4732'?'Si4732':'BK1080'))),
+      searchField(`radio-search-${chip}`,'搜索存台、频率或波段',state.radioQueries[chip],value=>{state.radioQueries[chip]=value;state.radioPages[chip]=0;renderView();}),
+      selectControl('广播波段',[{value:'all',label:'全部波段'},...bands.map(band=>({value:band,label:String(band).toUpperCase()}))],state.radioBands[chip],value=>{state.radioBands[chip]=value;state.radioPages[chip]=0;renderView();})),
+      element('div',{class:'grid-action-row'},pageActionsNode,element('span',{class:'toolbar-count'},`${all.filter(active).length} 个有效记录`))));
+    const headings=[['number','编号'],['band','波段'],['name','名称'],['frequency','频率'],['mode','模式'],...(chip==='si4732'?[['bfo','BFO / Hz']]:[]),['status','状态'],['actions','操作']];
+    const head=element('tr',{},...headings.map(([key,label],index)=>element('th',{scope:'col','data-column':key,class:index===0?'cell-number':''},label)));
     const body=element('tbody');
     for(const row of visible){
       const isVfo=row.is_vfo===true||String(row.number).toLowerCase()==='vfo';
       const tr=element('tr',{class:[!active(row)?'is-empty':'',row.modified?'is-modified':''].filter(Boolean).join(' ')});
-      tr.append(element('td',{class:'cell-number mono'},isVfo?'VFO':numberOf(row)),element('td',{},pill(display(row.band).toUpperCase(),'blue')),
-        element('td',{class:'cell-name'},display(row.name,isVfo?'当前频率':'—')),inlineCell(row,'frequency',active(row)?display(row.frequency):'—',{className:'cell-frequency'}),inlineCell(row,'mode',active(row)?display(row.mode):'—'));
+      tr.append(element('td',{class:'cell-number mono','data-column':'number'},isVfo?'VFO':numberOf(row)),element('td',{'data-column':'band'},pill(display(row.band).toUpperCase(),'blue')),
+        element('td',{class:'cell-name','data-column':'name'},display(row.name,isVfo?'当前频率':'—')),inlineCell(row,'frequency',active(row)?display(row.frequency):'—',{className:'cell-frequency'}),inlineCell(row,'mode',active(row)?display(row.mode):'—'));
       if(chip==='si4732')tr.append(inlineCell(row,'bfo',active(row)?display(row.bfo):'—',{className:'mono'}));
-      tr.append(element('td',{},pill(active(row)?(isVfo?'VFO':'已保存'):'空槽',active(row)?'green':'outline')),
-        element('td',{class:'cell-actions'},iconButton('edit',`编辑 ${String(row.band||'')} ${isVfo?'VFO':`存台 ${numberOf(row)}`}`,()=>invoke('edit-radio',{chip,record:row,index:row.index}),state.busy)));
+      tr.append(element('td',{'data-column':'status'},pill(active(row)?(isVfo?'VFO':'已保存'):'空槽',active(row)?'green':'outline')),
+        element('td',{class:'cell-actions','data-column':'actions'},iconButton('edit',`编辑 ${String(row.band||'')} ${isVfo?'VFO':`存台 ${numberOf(row)}`}`,()=>invoke('edit-radio',{chip,record:row,index:row.index}),state.busy)));
       body.append(tr);
     }
-    panel.append(inlineHint(),element('div',{class:'table-wrap inline-table-wrap','data-inline-table':chip},element('table',{class:'data-table inline-data-table'},element('thead',{},head),body)));
+    panel.append(element('div',{class:'table-wrap inline-table-wrap','data-inline-table':chip},element('table',{class:'data-table inline-data-table','data-grid-kind':chip},element('thead',{},head),body)));
     if(!visible.length)panel.append(element('div',{class:'no-matches'},all.length?'没有匹配的存台。':'当前工作区尚未载入这一接收芯片的存台区域。'));
-    panel.append(tableFooter({total:rows.length,page,pageSize,onPage:value=>{state.radioPages[chip]=value;renderView();},onSize:value=>{state.pageSize=Number(value);state.radioPages[chip]=0;renderView();}}));
-    panel.append(element('div',{class:'notice-line'},icon('info'),element('span',{},chip==='si4732'?'Si4732 各波段记录分开编辑；VFO 与存台记录明确区分。BFO 使用带符号 Hz，以 10 Hz 为编辑步进。':'BK1080 只提供 FM 存台编辑。选择此视图不会改变设备的接收芯片类型，也不表示已检测到该芯片。')));
+    panel.append(inlineHint(),tableFooter({total:rows.length,page,pageSize,onPage:value=>{state.radioPages[chip]=value;renderView();},onSize:value=>{state.pageSize=Number(value);state.radioPages[chip]=0;renderView();}}));
     return panel;
   }
 
@@ -712,18 +815,19 @@ export function mountWorkbench({onAction} = {}) {
       messages:{key:'messages',kind:'message',icon:'message',columns:[['number','编号'],['name','名称 / 用途'],['text','文本内容']]},
     };
     const config=configs[view],all=model[config.key]||[];
-    if(!hasWorkspace()||!all.length)return element('section',{class:'panel'},emptyState({iconName:config.icon,title:hasWorkspace()?'当前区域尚未载入':`载入${VIEW_META[view][0]}`,message:'读取设备或导入相应工作区数据后，可编辑这一组记录。',actions:!hasWorkspace()}));
+    if(!hasWorkspace()||!all.length)return element('section',{class:'panel grid-panel'},element('div',{class:'grid-toolbar'},element('div',{class:'grid-action-row'},pageActionsNode)),emptyState({iconName:config.icon,title:hasWorkspace()?'当前区域尚未载入':`载入${VIEW_META[view][0]}`,message:'读取设备或导入备份后编辑。',actions:!hasWorkspace()}));
     const query=state.recordQueries[view].trim().toLowerCase();
     const rows=query?all.filter(row=>config.columns.some(([key])=>String(key==='number'?numberOf(row):row[key]??'').toLowerCase().includes(query))):all;
     const size=state.pageSize;
     state.recordPages[view]=Math.min(state.recordPages[view],Math.max(0,Math.ceil(rows.length/size)-1));
     const page=state.recordPages[view],visible=rows.slice(page*size,(page+1)*size);
     registerInlineTable(view,rows,config.columns,size);
-    const panel=element('section',{class:'panel'});
-    panel.append(element('div',{class:'toolbar'},element('div',{class:'toolbar-left'},searchField(`records-search-${view}`,'搜索名称、编号或内容',state.recordQueries[view],value=>{state.recordQueries[view]=value;state.recordPages[view]=0;renderView();})),
-      element('div',{class:'toolbar-right'},element('span',{class:'toolbar-count'},`${all.length} 个记录槽位`),view==='vfo'?columnSwitch('vfo'):null)));
-    const table=element('table',{class:`data-table${view!=='messages'?' inline-data-table':''}`}),body=element('tbody');
-    table.append(element('thead',{},element('tr',{},...config.columns.map(([,label],index)=>element('th',{scope:'col',class:index===0?'cell-number':''},label)),element('th',{scope:'col'},'操作'))));
+    const panel=element('section',{class:'panel grid-panel'});
+    panel.append(element('div',{class:'grid-toolbar'},element('div',{class:'grid-search-row'},searchField(`records-search-${view}`,'搜索名称、编号或内容',state.recordQueries[view],value=>{state.recordQueries[view]=value;state.recordPages[view]=0;renderView();}),
+      element('span',{class:'toolbar-count'},`${all.length} 个记录槽位`),view==='vfo'?columnSwitch('vfo'):null),
+      pageActionsNode.childElementCount?element('div',{class:'grid-action-row'},pageActionsNode):null));
+    const table=element('table',{class:`data-table${view!=='messages'?' inline-data-table':''}${view==='vfo'&&state.columnMode.vfo==='detailed'?' is-detailed':''}`,'data-grid-kind':view}),body=element('tbody');
+    table.append(element('thead',{},element('tr',{},...config.columns.map(([key,label],index)=>element('th',{scope:'col','data-column':key,class:index===0?'cell-number':''},label)),element('th',{scope:'col','data-column':'actions'},'操作'))));
     for(const row of visible){
       const tr=element('tr',{class:[!active(row)?'is-empty':'',row.modified?'is-modified':''].filter(Boolean).join(' ')});
       for(const[key]of config.columns){
@@ -732,12 +836,13 @@ export function mountWorkbench({onAction} = {}) {
         if(key==='text'){cell.style.whiteSpace='normal';cell.style.minWidth='230px';cell.style.maxWidth='560px';cell.style.overflowWrap='anywhere';}
         tr.append(cell);
       }
-      tr.append(element('td',{class:'cell-actions'},iconButton('edit',`编辑记录 ${numberOf(row)}`,()=>invoke('edit-record',{kind:config.kind,record:row,index:row.index}),state.busy)));
+      tr.append(element('td',{class:'cell-actions','data-column':'actions'},iconButton('edit',`编辑记录 ${numberOf(row)}`,()=>invoke('edit-record',{kind:config.kind,record:row,index:row.index}),state.busy)));
       body.append(tr);
     }
-    table.append(body);if(view!=='messages')panel.append(inlineHint());
+    table.append(body);
     panel.append(element('div',{class:`table-wrap${view!=='messages'?' inline-table-wrap':''}`,'data-inline-table':view},table));
     if(!visible.length)panel.append(element('div',{class:'no-matches'},'没有匹配的记录。'));
+    if(view!=='messages')panel.append(inlineHint());
     panel.append(tableFooter({total:rows.length,page,pageSize:size,onPage:value=>{state.recordPages[view]=value;renderView();},onSize:value=>{state.pageSize=Number(value);state.recordPages[view]=0;renderView();}}));
     return panel;
   }
@@ -1011,9 +1116,12 @@ export function mountWorkbench({onAction} = {}) {
   }
 
   function renderView() {
+    renderDepth++;
+    try {
     const focused=host.contains(document.activeElement)&&document.activeElement?.dataset.preserveFocus ? document.activeElement : null;
     const focusId=focused?.id,start=focused?.selectionStart,end=focused?.selectionEnd;
     const scroll=host.querySelector('.inline-table-wrap'),scrollView=scroll?.dataset.inlineTable,scrollLeft=scroll?.scrollLeft,scrollTop=scroll?.scrollTop;
+    if(host.contains(pageActionsNode))pageActionsHome.append(pageActionsNode);
     host.replaceChildren();
     if(model.connection.state==='connected'&&model.connection.passwordRequired)host.append(element('div',{class:'info-banner warning'},icon('shield'),element('span',{},`设备要求密码认证。请使用上方“输入设备密码”完成正常认证，随后读取本次设备${state.view==='fonts'?'字库':'配置'}。密码不写入工作区或连接日志。`)));
     if(model.workspace?.mode==='demo'&&state.view!=='fonts')host.append(element('div',{class:'demo-banner'},element('span',{},element('strong',{},'演示工作区'), ' · 当前记录由合成数据生成，可体验编辑与差分，不代表任何实机读数。'),button('导入自己的备份',importFile,{tone:'quiet',small:true,disabled:state.busy})));
@@ -1023,6 +1131,7 @@ export function mountWorkbench({onAction} = {}) {
     const replacementScroll=host.querySelector('.inline-table-wrap');
     if(scroll&&replacementScroll&&replacementScroll.dataset.inlineTable===scrollView){replacementScroll.scrollLeft=scrollLeft;replacementScroll.scrollTop=scrollTop;}
     if(focusId){const replacement=document.getElementById(focusId);replacement?.focus({preventScroll:true});if(replacement?.setSelectionRange&&start!=null)replacement.setSelectionRange(start,end);}
+    } finally {renderDepth--;}
   }
 
   function render(update={}) {
@@ -1041,7 +1150,7 @@ export function mountWorkbench({onAction} = {}) {
     syncInlineContext();
     const ids=new Set(model.channels.map(row=>row.index));
     for(const id of state.selected)if(!ids.has(id))state.selected.delete(id);
-    renderChrome();if(!onlyLogs||state.view==='logs')renderView();
+    renderChrome();if((!onlyLogs||state.view==='logs')&&!state.inlinePending)renderView();
   }
 
   function openEditor(kind,record,fields=[]) {
@@ -1051,14 +1160,21 @@ export function mountWorkbench({onAction} = {}) {
     const id=numberOf(record);
     dialog.replaceChildren();
     const isVfo=record.is_vfo||String(record.number).toLowerCase()==='vfo'||kind==='vfo';
-    const titleBlock=element('div',{},element('div',{class:'editor-kicker'},kind==='channel'?'CHANNEL EDITOR':kind==='scan'?'SCAN EDITOR':kind==='contact'?'CONTACT EDITOR':kind==='message'?'MESSAGE EDITOR':kind==='vfo'?'VFO EDITOR':'BROADCAST EDITOR'),element('h2',{id:'editor-title'},label),element('div',{class:'editor-record-tag'},pill(record.title||`${isVfo?'VFO':`记录 ${id}`}${record.band?` · ${String(record.band).toUpperCase()}`:''}`,'blue')));
+    const titleBlock=element('div',{},element('h2',{id:'editor-title'},label),element('div',{class:'editor-record-tag'},pill(record.title||`${isVfo?'VFO':`记录 ${id}`}${record.band?` · ${String(record.band).toUpperCase()}`:''}`,'blue')));
     dialog.append(element('header',{class:'modal-header'},titleBlock,iconButton('close','关闭编辑器',()=>dialog.close())));
     const form=element('form',{class:'editor-form'}),body=element('div',{class:'editor-body'});
-    body.append(element('p',{class:'editor-description'},'保存会更新本地工作区。设备写入将在审阅差分后单独确认。'));
     const error=element('div',{class:'form-error',hidden:true,role:'alert'});
-    body.append(buildFields(fields,record,'editor'),error);
+    const sections=new Map();let section='常用';
+    for(const field of fields){if(field.section)section=field.section;if(!sections.has(section))sections.set(section,[]);sections.get(section).push(field);}
+    if(sections.size>1){
+      const groups=element('div',{class:'editor-sections'});let index=0;
+      for(const [title,items]of sections){groups.append(element('details',{class:'editor-section',open:index===0?'':null},element('summary',{},title),
+        buildFields(items.map(field=>({...field,section:undefined})),record,`editor-section-${index++}`)));}
+      body.append(groups);
+    }else body.append(buildFields(fields,record,'editor'));
+    body.append(error);
     const save=element('button',{type:'submit',class:'button button-primary',disabled:state.busy||!fields.some(field=>field.type!=='action'&&!field.readonly&&!field.disabled)},icon('check'),element('span',{},'保存到工作区'));
-    form.append(body,element('footer',{class:'modal-footer'},button('取消',()=>dialog.close(),{tone:'quiet'}),save));
+    form.append(body,element('footer',{class:'modal-footer'},element('span',{class:'modal-footer-note'},'仅修改本地工作区'),button('取消',()=>dialog.close(),{tone:'quiet'}),save));
     form.addEventListener('submit',async event=>{
       event.preventDefault();if(state.busy||!form.reportValidity())return;
       error.hidden=true;save.disabled=true;
@@ -1368,6 +1484,45 @@ export function mountWorkbench({onAction} = {}) {
     dialog.append(content,element('footer',{class:'modal-footer'},button('知道了',()=>dialog.close(),{tone:'primary'})));show(dialog);
   }
 
+  function capturedGridControl(event) {
+    if(!(state.inlineDraft||state.inlinePending)||event.target?.closest?.('dialog,[data-inline-editor],.grid-edit-actions'))return null;
+    const control=event.target?.closest?.('button,input[type="checkbox"]');
+    if(!control||control.disabled)return null;
+    if(control.matches('button[data-record-target][data-edit-key]'))return {control,intent:{kind:'cell',target:JSON.parse(control.dataset.recordTarget),key:control.dataset.editKey,view:state.view}};
+    const change=control.matches('input[type="checkbox"]')&&host.contains(control),handler=controlEvents.get(control)?.get(change?'change':'click');
+    if(!handler)return null;
+    const checked=change?(event.type==='pointerdown'?!control.checked:control.checked):undefined;
+    return {control,intent:{kind:'action',run:()=>handler.call(control,{target:change?{checked}:control,currentTarget:control,preventDefault(){},stopPropagation(){}})}};
+  }
+  document.addEventListener('pointerdown',event=>{
+    host.querySelectorAll('.grid-more-actions[open]').forEach(menu=>{if(!menu.contains(event.target))menu.open=false;});
+    consumedPointerControl=null;
+    if((state.inlineDraft||state.inlinePending)&&event.target?.closest?.('.grid-edit-actions')){event.preventDefault();return;}
+    const captured=capturedGridControl(event);if(!captured)return;
+    // Capture the stable operation before blur can remove its DOM node. The
+    // matching click is consumed, never replayed on a detached old element.
+    event.preventDefault();event.stopPropagation();consumedPointerControl=captured.control;
+    void requestGridTransition(captured.intent);
+  },{capture:true,signal:abort.signal});
+  document.addEventListener('pointerup',()=>{
+    const control=consumedPointerControl,timer=setTimeout(()=>{timers.delete(timer);if(consumedPointerControl===control)consumedPointerControl=null;},0);timers.add(timer);
+  },{capture:true,signal:abort.signal});
+  document.addEventListener('click',event=>{
+    const control=event.target?.closest?.('button,input[type="checkbox"]');
+    if(control&&control===consumedPointerControl){consumedPointerControl=null;event.preventDefault();event.stopImmediatePropagation();return;}
+    const captured=capturedGridControl(event);if(!captured)return;
+    event.preventDefault();event.stopImmediatePropagation();void requestGridTransition(captured.intent);
+  },{capture:true,signal:abort.signal});
+
+  listen(host,'focusout',event=>{
+    if(renderDepth||!event.target?.isConnected||!state.inlineDraft||!event.target.closest?.('.grid-toolbar,.table-footer')
+      ||event.relatedTarget?.closest?.('.grid-toolbar,.table-footer,[data-inline-editor],.grid-edit-actions'))return;
+    void requestGridTransition({kind:'close',focus:false});
+  });
+  document.addEventListener('keydown',event=>{if(event.key==='Escape')host.querySelectorAll('.grid-more-actions[open]').forEach(menu=>{menu.open=false;});},{signal:abort.signal});
+
+  listen(window,'beforeunload',event=>{if(inlineChanged(state.inlineDraft)||state.inlinePending){event.preventDefault();event.returnValue='';}});
+
   listen(byId('connect-button'),'click',()=>model.connection.state==='connected'?invoke('disconnect'):openConnection());
   listen(byId('authenticate-button'),'click',openAuthentication);
   listen(byId('read-button'),'click',()=>invoke('read',{scope:'all'}));
@@ -1384,5 +1539,5 @@ export function mountWorkbench({onAction} = {}) {
   listen(byId('credentials-dialog'),'close',()=>{byId('credentials-dialog').querySelectorAll('input[type="password"]').forEach(input=>{input.value='';});});
   for(const dialog of dialogs)listen(dialog,'click',event=>{if(event.target===dialog){const rect=dialog.getBoundingClientRect();if(event.clientX<rect.left||event.clientX>rect.right||event.clientY<rect.top||event.clientY>rect.bottom)dialog.close();}});
   render();
-  return {render,toast,openEditor,openCredentials,openWritePreview,closeDialog,setBusy,confirm,navigate,destroy(){abort.abort();for(const timer of timers)clearTimeout(timer);timers.clear();closeDialog();if(confirmResolve){confirmResolve(false);confirmResolve=null;}}};
+  return {render,toast,openEditor,openCredentials,openWritePreview,closeDialog,setBusy,confirm,navigate,destroy(){invalidateInline();abort.abort();for(const timer of timers)clearTimeout(timer);timers.clear();closeDialog();if(confirmResolve){confirmResolve(false);confirmResolve=null;}}};
 }

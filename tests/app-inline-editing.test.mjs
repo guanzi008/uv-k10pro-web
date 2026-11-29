@@ -65,7 +65,7 @@ function change(control, value) {
   control.dispatchEvent(new Event('input', { bubbles: true }));
   control.dispatchEvent(new Event('change', { bubbles: true }));
 }
-async function nav(view) { await press(required(`[data-view="${view}"]`)); }
+async function nav(view) { await press(required(`.nav-item[data-view="${view}"]`)); }
 function cell(target, key) {
   const button = [...document.querySelectorAll('button[data-edit-key][data-record-target]')].find(node => {
     const actual = JSON.parse(node.dataset.recordTarget);
@@ -75,7 +75,8 @@ function cell(target, key) {
   assert.ok(button, `Missing cell ${JSON.stringify(target)} / ${key}`); return button;
 }
 async function edit(target, key, value) {
-  await press(cell(target, key)); change(required('[data-inline-value]'), value);
+  await press(cell(target, key)); const control=required('[data-inline-value]');change(control, value);
+  if(control.tagName==='SELECT')await eventually(()=>document.querySelector('[data-inline-value]')&&!required('[data-inline-value]').disabled,'Selected value did not finish saving');
   await press(required('[data-inline-save]'));
   await eventually(() => !document.querySelector('[data-inline-editor]'), 'Cell did not save');
 }

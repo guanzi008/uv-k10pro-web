@@ -53,7 +53,7 @@ function change(field,value){if(field.type==='checkbox')field.checked=value;else
 function submit(form){form.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));}
 const idle=()=>required('#cancel-button').disabled;
 async function startApp(){await import(`../src/app.mjs?font-integration-${++appNumber}`);await delay(0);}
-async function fonts(){await press(required('[data-view="fonts"]'));}
+async function fonts(){await press(required('.nav-item[data-view="fonts"]'));}
 function syntheticFont(length=257){return Uint8Array.from({length},(_,index)=>(index*13+17)%251);}
 function memory(){const data=createDemoWorkspace().data;data.fill(0xa5,FONT_RESOURCE_RANGE.address,FONT_RESOURCE_RANGE.address+FONT_RESOURCE_RANGE.length);return data;}
 function transportsFor(source,{onRequest}={}){
@@ -124,7 +124,7 @@ test('real app: local ZK import, aligned backup, durable recovery, verified writ
     assert.deepEqual(new Uint8Array(Buffer.from(recovery.segments[0].data,'base64')),before);
     await selectFont(env,recoveryText,'restore.k10font');await preview();await writeFont();
     assert.deepEqual(transport.memory.slice(FONT_RESOURCE_RANGE.address,FONT_RESOURCE_RANGE.address+SECTOR_SIZE),before,'Restoring a recovery package must use the normal reviewed write path');
-    await press(required('[data-view="channels"]'));
+    await press(required('.nav-item[data-view="channels"]'));
     assert.equal(required('#summary-name').textContent,'尚未载入','Font operations must not create a configuration workspace');
     assert.deepEqual(env.errors.map(String),[]);
   }finally{await transportState.cleanup();env.cleanup();}
@@ -155,7 +155,7 @@ test('real app: recovery persistence failure sends zero WRITE and preserves loca
     globalThis.indexedDB=env.factory;assert.equal(await latestFontRecovery(),null,'The failed transaction must not be reported as durable');
     const readsBefore=resourceReads(transport).length;await preview();
     assert.ok(resourceReads(transport).length>=readsBefore+SECTOR_SIZE/CHUNK_SIZE,'A failed attempt invalidates its old read baseline');
-    await press(required('[data-view="channels"]'));
+    await press(required('.nav-item[data-view="channels"]'));
     assert.match(required('#view-host tbody tr').textContent,/FONTKEEP/);assert.equal(required('#summary-changes').textContent,dirtyBefore);
     assert.deepEqual(env.errors.map(String),[]);
   }finally{globalThis.indexedDB=env.factory;await transportState.cleanup();env.cleanup();}

@@ -77,7 +77,7 @@ function change(field, value) {
   field.dispatchEvent(new Event('change', { bubbles: true }));
 }
 function submit(form) { form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); }
-async function nav(view) { await press(required(`[data-view="${view}"]`)); }
+async function nav(view) { await press(required(`.nav-item[data-view="${view}"]`)); }
 async function editFirstChannel(name) {
   await press(required('#view-host tbody tr .cell-actions button'));
   change(required('[data-field-key="name"]', required('#editor-dialog')), name);

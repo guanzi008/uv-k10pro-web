@@ -483,10 +483,14 @@ function applyCell({ target, key, value, workspaceId, revision }) {
   // cell value never passes through the full editor's active/attribute path.
   const next = patchRecordCell(ws, target, key, value);
   ws.apply(next);
-  if (ws.revision !== revision) state.plan = null;
-  state.edit = null; render();
-  log('已保存单元格到本地工作区，可撤销；设备写入请另行审阅差分。');
-  return { workspaceId: ws.id, revision: ws.revision };
+  const changed = ws.revision !== revision;
+  if (changed) state.plan = null;
+  state.edit = null;
+  if (changed) {
+    render();
+    log('已保存单元格到本地工作区，可撤销；设备写入请另行审阅差分。');
+  }
+  return { workspaceId: ws.id, revision: ws.revision, changed };
 }
 function applyEditor({ kind, record, values }) {
   const ws = needWorkspace(), edit = state.edit;
@@ -1067,7 +1071,9 @@ async function action(type, payload = {}) {
       if (type === 'connect' || (state.session && !state.session.connected)) state.connectionState = cancelled ? 'disconnected' : 'error';
       render();
     }
-    log(message, cancelled ? 'info' : 'error');
+    // Cell validation is shown next to the grid. A rejected blur must leave
+    // the draft intact without generating a global error log and re-render.
+    if (type !== 'save-cell') log(message, cancelled ? 'info' : 'error');
     if (message !== error.message) {
       const displayed = new Error(message, { cause: error }); displayed.code = error.code;
       displayed.mayHaveModifiedDevice = error.mayHaveModifiedDevice; throw displayed;

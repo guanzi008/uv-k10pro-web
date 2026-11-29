@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-@layer base, layout, components, views, responsive;
+@layer base, layout, components, views, responsive, cps;
+@import url("./cps-layout.css") layer(cps);
 
 @layer views {
   .inline-table-wrap{max-height:min(70vh,800px);overflow:auto;overscroll-behavior:contain;scroll-padding-top:48px}

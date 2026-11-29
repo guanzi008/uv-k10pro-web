@@ -54,7 +54,7 @@ function namedButton(name, root = document) {
   assert.ok(result, `Missing button: ${name}`); return result;
 }
 async function press(button) { assert.equal(button.disabled, false, `Disabled: ${button.textContent}`); button.click(); await delay(0); }
-async function nav(view) { await press(required(`[data-view="${view}"]`)); }
+async function nav(view) { await press(required(`.nav-item[data-view="${view}"]`)); }
 function input(key, value, root = required('#editor-dialog')) {
   const field = required(`[data-field-key="${key}"]`, root);
   if (field.type === 'checkbox') field.checked = value; else field.value = value;

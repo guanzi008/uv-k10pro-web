@@ -1,6 +1,6 @@
 # Validation record · 2026-11-29
 
-This record describes evidence for the `0.5.0` Web workbench. It does
+This record describes evidence for the `0.6.0` Web workbench. It does
 not claim that a physical UV-K10 Pro has been connected or that the complete
 official firmware boots in a board emulator.
 
@@ -15,11 +15,13 @@ npm run check
 npm run build
 ```
 
-Result before publication: **329 tests passed, 0 failed, 0 cancelled, 0 skipped**.
-Syntax, local-import and distribution checks passed for 114 source and distribution
-files; the static build and `git diff --check` also passed. The previous `0.4.0`
-baseline passed 290 tests (`0.3.0`: 215; `0.2.0`: 179). This release adds 23 local
-record-editing cases, 13 inline-UI cases, and 3 real-application integration cases.
+Result before publication: **342 tests passed, 0 failed, 0 cancelled, 0 skipped**.
+Syntax, local-import and distribution checks passed for 115 source and distribution
+files; the static build and `git diff --check` also passed. The previous `0.5.0` baseline passed 329
+tests (`0.4.0`: 290; `0.3.0`: 215; `0.2.0`: 179). This release adds 13 event-flow
+and compact-layout DOM cases, taking the inline-UI suite to 26 cases, and updates
+the existing real-application cases for immediate select commits. The 23 local
+record-editing cases and 3 real-application inline cases remain included.
 The existing 75 font/resource, protocol-preflight, storage and application
 regressions remain included. All browser/device peers in these automated tests
 are synthetic.
@@ -54,13 +56,32 @@ CI repeats the commands above on the submitted commit; its result is available f
 | Font UI/application | Standalone operation without a channel workspace, import/backup/preview/write/export controls, exact-preview confirmation, disconnect/reconnect invalidation, actual app with synthetic memory plus IndexedDB, persistent-store failure causing zero WRITE and offline recovery export |
 | Deployment resource consistency | Nested module changes invalidate the complete module graph and stylesheet URL together; unchanged content keeps stable URLs, relative imports resolve and former flat URLs remain available |
 | Single-cell codecs | Strict target and field validation, loaded coverage, unknown/no-op byte preservation, exact RX/TX pairing and band attributes, invalid offset/clamping guards, shared VFO attributes and FM bytes, DCS octal, signed BFO and numeric contacts |
-| Inline editing UI | Enter/Escape and explicit buttons, native cancel-button keyboard behavior, Tab/Shift+Tab across pages and reordered rows, log/focus preservation, recoverable hidden drafts, stale/late-result rejection, all-filtered selection and revision-bound write previews |
+| Inline editing UI | Single-click transitions captured before blur, text-blur and select-change commits, atomic tone controls, invalid-input retention, Enter/Shift+Enter by column and Tab/Shift+Tab by field across pages/reordering, source-record removal, pending-intent serialization, detached-event and stale-result rejection, IME, first-draft unload protection, fixed toolbars, inherited full-editor groups and revision-bound write previews |
 | Inline real application | Exported project bytes after a single name edit, invalid then corrected 10 Hz RX input, atomic undo, DCS inversion, reverse labeling, VFO A/B identity, shared FM edits, SW BFO, contact-table separation and zero-frequency VFO refusal in the full editor |
 
 The DOM regression exposed and fixed a real bug where `selected="false"` still
 selected an option. The test now checks that editing a channel name preserves
 its FM modulation. It also edits a channel from 145 MHz to 430 MHz using the
 loaded band plan and verifies the resulting attribute is band 5.
+
+## Layout and editing review
+
+The compact layout replaces stacked summary cards with one workspace status
+line. Search and actions remain above the scrolling record region; shared
+editing feedback and pagination remain below it. Named column widths, fixed
+table layout and one-line cell controls keep editing from expanding a row.
+The left record identifiers and right complete-editor actions remain available
+while scrolling horizontally. The outer shell has a short-height fallback so
+controls remain reachable when the viewport is too short for the fixed grid.
+
+The previous deployed `0.5.0` page was measured in a desktop browser at
+1363 × 936 CSS pixels: the initial channel header began at y = 614.77, the
+summary cards occupied 79.59 pixels, and an ordinary row was 56 pixels tall.
+Opening the first name editor expanded that row to 143.28 pixels. These are
+observations of that old page, not inferred CSS dimensions.
+
+Automatic commits update only the local workspace. Full device writing still
+requires its existing preview, session checks, recovery snapshot and readback.
 
 ## Independent stock instruction evidence
 

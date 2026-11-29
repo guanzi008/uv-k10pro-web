@@ -40,7 +40,7 @@ function setup(onAction=()=>{}){const env=environment(),ui=mountWorkbench({onAct
 test('font tools are available without a channel workspace and keep local import separate from configuration tools',()=>{
   const {env,ui,cleanup}=setup();
   try{
-    assert.equal(required('[data-view="fonts"]').getAttribute('aria-current'),'page');
+    assert.equal(required('.nav-item[data-view="fonts"]').getAttribute('aria-current'),'page');
     assert.equal(required('#page-title').textContent,'字库备份与写入');
     for(const id of ['workspace-summary','import-button','read-button','write-button'])assert.equal(required(`#${id}`).hidden,true);
     assert.equal(namedButton('备份完整资源区').disabled,true);
