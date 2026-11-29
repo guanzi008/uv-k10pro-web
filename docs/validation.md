@@ -1,6 +1,6 @@
-# Validation record · 2026-11-26
+# Validation record · 2026-11-29
 
-This record describes evidence for the `0.2.0` Web workbench. It does
+This record describes evidence for the `0.3.0` Web workbench. It does
 not claim that a physical UV-K10 Pro has been connected or that the complete
 official firmware boots in a board emulator.
 
@@ -15,9 +15,13 @@ npm run check
 npm run build
 ```
 
-Result before publication: **179 tests passed, 0 failed, 0 skipped**. The module
-syntax/import/distribution checks and static build also passed. CI repeats the
-same commands on the submitted commit; its result is available from the
+Result before publication: **215 tests passed, 0 failed, 0 cancelled, 0 skipped**.
+Syntax, local-import and distribution checks passed for 95 files; the static
+build and `git diff --check` also passed. The previous `0.2.0` baseline passed
+179 tests. The current release adds
+browser capability, transport lifecycle, application connection and mobile
+dialog regressions, as well as CPS language/encoding and VFO export cases.
+CI repeats the commands above on the submitted commit; its result is available from the
 [repository Actions page](https://github.com/guanzi008/uv-k10pro-web/actions).
 
 | Layer | What was exercised |
@@ -37,6 +41,11 @@ same commands on the submitted commit; its result is available from the
 | K8 Bluetooth | FF12/FFF2/FFF3 model profile, actual property verification, whole-frame/chunked strategies, 120 ms pacing, mixed CRC/placeholder response decoding, CPS versus Android length conventions and profile files |
 | Live APRS/session | AX.25/FCS vectors, K8 text/path rules, fixed command payloads, passive events interleaved with replies, changed challenge after location sync, explicit authentication reset, 10-second single-attempt timeout and cancellation |
 | New DOM flows | Native DAT export, copy/paste/batch/generation/history, signed BFO, credential clearing/redaction, BLE discovery choices, APRS preview invalidation, escaped receive text, one-shot location and late-result cancellation |
+| Browser capabilities | Actual method presence, secure context, Permissions Policy, Android BLE recommendation, embedded-browser guidance and availability explanations without an asynchronous pre-chooser probe |
+| Connection lifecycle | Cancellation while a chooser/native open is pending, late native results, setup timeouts, same-device ownership, stale notification/write isolation and idle-disconnect state propagation |
+| Android connection UI | Official K8 preset, synchronous user-gesture submission, collapsed advanced fields, discovery locks/cancellation, actual characteristic properties and single-dialog device reuse |
+| Application connection regression | Real application DOM with a synthetic chooser/protocol peer; no HELLO after a cancelled chooser, all configuration read ranges, immediate revocation of an open write preview on idle disconnect, local edits retained and a fresh read required after reconnect |
+| CPS compatibility additions | English/Chinese headers and enums, independent UTF-8/GB2312 bytes, rejection of ambiguous/unrepresentable text and unknown offset direction, all 14 VFO modulation-conflict reports without changing source bytes |
 
 The DOM regression exposed and fixed a real bug where `selected="false"` still
 selected an option. The test now checks that editing a channel name preserves
@@ -76,17 +85,19 @@ No physical serial/USB/BLE transfer, flash cycle, RF reception/transmission,
 audio path or LCD panel result has been measured in this turn. Browser adapter
 tests use fake APIs; the stock experiments do not model an entire board.
 
-The local HTTP server was started successfully. The available cloud browser
-does not share the executor's localhost and reported connection refused for
-that URL. Consequently this turn does not include an actual browser visual
-layout, mobile viewport or Canvas-painting acceptance result. JSDOM validates
-events and DOM behavior, not pixel rendering or browser device permission UI.
+JSDOM validates events and DOM behavior, not pixel rendering or browser device
+permission UI. Browser review uses the public HTTPS GitHub Pages site rather
+than the executor's localhost. A desktop page review does not establish Android
+viewport, Android Bluetooth stack, real permission-picker or Canvas-painting
+acceptance. Physical-radio results must be recorded separately.
 
 The K10/K8 GATT binding has been recovered from both APK64 and APK68 AOT call
 paths. This resolves model ownership; it does not validate a physical browser
 BLE connection. Whole-frame GATT long writes and real notifications remain
 device/browser acceptance items. [ble-profile.md](ble-profile.md) distinguishes
 the recovered profile, exact sample provenance and hardware boundaries.
+[browser-connections.md](browser-connections.md) records browser conditions,
+current Android interface support, cancellation semantics and cleanup limits.
 
 The complete recovered K8 ordinary programming scope is enumerated in
 [feature-coverage.md](feature-coverage.md). App/cloud account services, firmware

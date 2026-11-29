@@ -4,7 +4,7 @@
 import { PROFILE } from './profile.mjs';
 import { MemoryWorkspace } from './workspace.mjs';
 import { hex } from './encoding.mjs';
-import { CHANNEL_FIELDS } from './channel-codec.mjs';
+import { CHANNEL_FIELDS, CHANNEL_SIZE, VFO_BASE, VFO_BAND_COUNT } from './channel-codec.mjs';
 
 export const CPS_DAT_SIZE = 0xd7000;
 export const CPS_DAT_VERSION = '0.56';
@@ -93,15 +93,33 @@ export function inspectCpsDatExport(workspace) {
   ];
   if (!workspace.provenance.cps_dat_original)
     warnings.push('新 DAT 的非配置填充区按官方保存器初始化为 FF；这不是电台全片转储。');
+  const modulationIssues = [];
+  const inspectMode = (address, descriptor) => {
+    const raw = workspace.data[address + CHANNEL_FIELDS.modulation.offset];
+    if (raw < 2) return;
+    modulationIssues.push({ ...descriptor, address: address + CHANNEL_FIELDS.modulation.offset,
+      raw, reason: raw <= 3 ? 'firmware_cps_enum_mismatch' : 'unknown_modulation' });
+  };
   if (workspace.has(0, 999 * 64) && workspace.has(0x11000, 999)) {
     // CPS 0.56 offers three labels, while stock ENG 8.02.16 has four modes.
     // DAT is byte-preserving: report this consumer mismatch, never remap bytes.
-    let incompatible = 0;
     for (let index = 0; index < 999; index++)
-      if (workspace.data[0x11000 + index] !== 255 && workspace.data[index * 64 + CHANNEL_FIELDS.modulation.offset] >= 2) incompatible++;
-    if (incompatible) warnings.push(`${incompatible} 个信道含 CPS/固件调制枚举差异；DAT 保留原字节，不保证官方 PC 显示及重存语义。`);
+      if (workspace.data[0x11000 + index] !== 255) inspectMode(index * CHANNEL_SIZE, { kind: 'channel', index });
   }
-  return { supported: missing.length === 0, size: CPS_DAT_SIZE, missing: missing.map(r => ({ ...r })), warnings };
+  // VFOs use the same channel-record modulation field. Inspect both A/B records
+  // in every band; an erased slot alone is not evidence of a selected mode.
+  for (let index = 0; index < VFO_BAND_COUNT * 2; index++) {
+    const address = VFO_BASE + index * CHANNEL_SIZE;
+    if (!workspace.has(address, CHANNEL_SIZE) || workspace.data.subarray(address, address + CHANNEL_SIZE).every(value => value === 255)) continue;
+    inspectMode(address, { kind: 'vfo', index, band: Math.floor(index / 2), side: index % 2 });
+  }
+  for (const [kind, label] of [['channel', '信道'], ['vfo', 'VFO']]) {
+    const issues = modulationIssues.filter(issue => issue.kind === kind);
+    if (!issues.length) continue;
+    const unknown = issues.filter(issue => issue.reason === 'unknown_modulation').length;
+    warnings.push(`${issues.length} 个${label}含 CPS/固件调制枚举差异或未知值${unknown ? `（其中 ${unknown} 个为未知调制值）` : ''}；DAT 保留原字节，不保证官方 PC 显示及重存语义。`);
+  }
+  return { supported: missing.length === 0, size: CPS_DAT_SIZE, missing: missing.map(r => ({ ...r })), warnings, modulationIssues };
 }
 
 export async function exportCpsDat(workspace) {

@@ -12,14 +12,15 @@ import { openBitmapEditor } from './ui/bitmap-editor.mjs';
 import { BAND_PLAN_COVERAGE, readVfoBandDefinition, readBandGroups, resolveActiveBands, deriveChannelAttribute,
   patchVfoBandInImage, patchGroupBandInImage, patchBandGroupInImage, patchBandSelection } from './core/band-codec.mjs';
 import { exportProject, importProject, importNor, exportNor, exportChannelsCsv, importChannelsCsv,
-  exportCpsCsv, exportRadioCsv, importRadioCsv, decodeCsvFile, overlayConfiguration, MAX_FILE_BYTES } from './core/import-export.mjs';
+  exportCpsCsvFile, exportRadioCsv, importRadioCsv, decodeCsvFile, overlayConfiguration, MAX_FILE_BYTES } from './core/import-export.mjs';
 import { saveRecovery, latestRecovery } from './core/recovery.mjs';
 import { copyChannels, pasteChannels, moveChannels, sortChannels, batchPatchChannels, generateChannels } from './core/channel-tools.mjs';
 import { importCpsDat, exportCpsDat, inspectCpsDatExport } from './core/cps-project.mjs';
 import { prepareAprsMessage } from './core/aprs-frame.mjs';
 import { createDemoWorkspace } from './demo.mjs';
 import { ProgrammingSession, WebSerialTransport, WebUsbTransport, WebBluetoothTransport,
-  discoverBleCharacteristics, normalizeBleProfile, parseBleProfile, serializeBleProfile, DEFAULT_K8_BLE_PROFILE, normalizePassword } from './protocol/index.mjs';
+  discoverBleCharacteristics, normalizeBleProfile, parseBleProfile, serializeBleProfile, DEFAULT_K8_BLE_PROFILE, normalizePassword,
+  inspectBrowserCapabilities, formatConnectionError, ProtocolError } from './protocol/index.mjs';
 
 const state = { workspace: null, session: null, sessionId: null, controller: null, transport: '',
   connectionState: 'disconnected', logs: [], plan: null, busy: false, view: 'channels', edit: null,
@@ -125,6 +126,21 @@ function receiveLiveEvent(event) {
     checksumStatus: event.checksumStatus, reservedHex: hex(event.reserved) });
 }
 
+function watchSession(session) {
+  session.onStateChange(change => {
+    if (state.session !== session || !['error', 'closed'].includes(change.state)) return;
+    state.sessionId = null; state.plan = null; state.aprsPreview = null;
+    if (change.state === 'error') {
+      state.connectionState = change.error?.code === 'CANCELLED' ? 'disconnected' : 'error';
+      state.connectionError = formatConnectionError(change.error, state.transport);
+      // In-flight actions report their own failure. Idle link loss also needs
+      // to immediately disable device controls and invalidate the baseline.
+      if (!state.busy) log(`${state.connectionError} 本地编辑已保留，重新连接后请先读取设备。`, 'warning');
+    } else if (!state.connectionError) state.connectionState = 'disconnected';
+    render();
+  });
+}
+
 function render() {
   const ws = state.workspace;
   const model = { workspace: ws ? { id: ws.id, name: ws.name, mode: ws.mode, bytes: ws.loadedBytes,
@@ -135,10 +151,9 @@ function render() {
     : { id: 'empty', name: '尚未载入', mode: 'empty', bytes: 0, dirtyBytes: 0, modifiedCount: 0, complete: false },
     connection: connectionModel(), live: liveModel(), channels: [], vfos: [], contacts: [], messages: [],
     radio: { si4732: [], bk1080: [] }, settingsGroups: [], scans: [], changes: [], logs: state.logs.slice(),
-    capabilities: { serial: Boolean(navigator.serial && globalThis.isSecureContext),
-      usb: Boolean(navigator.usb && globalThis.isSecureContext), ble: Boolean(navigator.bluetooth && globalThis.isSecureContext),
+    capabilities: { ...inspectBrowserCapabilities(),
       defaultBleProfile: DEFAULT_K8_BLE_PROFILE,
-      bleReason: '已提供从 K8 App 还原的 K10 Pro 蓝牙预设。连接时会检查实际特征能力；浏览器与实机的长写入仍待验证。', features } };
+      features } };
   if (ws) {
     for (let index = 0; index < 999; index++) {
       if (!ws.has(index * 64, 64) || !ws.has(0x11000 + index, 1)) continue;
@@ -559,8 +574,10 @@ async function action(type, payload = {}) {
       }
       case 'discover-ble':
         if (state.session?.connected) throw new Error('请先断开编程连接，再检查蓝牙服务。');
-        return await runBusy('检查蓝牙服务', async () => {
-          const result = await discoverBleCharacteristics({ serviceUuid: payload.serviceUuid });
+        return await runBusy('检查蓝牙服务', async signal => {
+          state.bleDevice = null;
+          const result = await discoverBleCharacteristics({ serviceUuid: payload.serviceUuid, signal });
+          if (signal.aborted) throw new ProtocolError('Bluetooth inspection cancelled', 'CANCELLED');
           state.bleDevice = { device: result.device, serviceUuid: result.serviceUuid };
           log(`蓝牙服务检查完成：${result.characteristics.length} 个特征。未发送写频指令，未同步 RTC。`);
           return { serviceUuid: result.serviceUuid, characteristics: result.characteristics };
@@ -576,20 +593,38 @@ async function action(type, payload = {}) {
         if (payload.modelConfirmed !== true || payload.selectedModel !== PROFILE.model) throw new Error('请先明确确认设备本体型号为 UV-K10 Pro。');
         if (state.session?.connected) throw new Error('请先断开当前连接。');
         return await runBusy('连接设备', async signal => {
-          state.connectionState = 'connecting'; state.connectionError = ''; state.transport = payload.transport; render();
+          state.connectionState = 'connecting'; state.connectionError = ''; state.transport = payload.transport;
+          state.session = null; state.sessionId = null; state.plan = null; state.aprsPreview = null; render();
           const Transport = { serial: WebSerialTransport, usb: WebUsbTransport, ble: WebBluetoothTransport }[payload.transport];
           if (!Transport) throw new Error('不支持的传输方式。');
+          const inspectedDevice = state.bleDevice; state.bleDevice = null;
           const bleProfile = payload.transport === 'ble' ? normalizeBleProfile(payload) : null;
-          const device = bleProfile && state.bleDevice?.serviceUuid === bleProfile.serviceUuid ? state.bleDevice.device : undefined;
-          const transport = await Transport.request({ ...payload, ...(device ? { device } : {}) });
-          const session = new ProgrammingSession(transport, { selectedModel: payload.selectedModel });
-          state.session = session; state.sessionId = crypto.randomUUID();
-          session.onEvent(event => { if (state.session === session) receiveLiveEvent(event); });
+          // Reuse only an inspection explicitly selected in this open dialog.
+          // A normal reconnect must let the user choose the target radio again.
+          const device = payload.reuseDiscoveredDevice === true && bleProfile
+            && inspectedDevice?.serviceUuid === bleProfile.serviceUuid ? inspectedDevice.device : undefined;
+          let transport, session;
           try {
-            const identity = await session.connect({ signal }); state.connectionState = 'connected';
+            // Invoke requestDevice/requestPort directly from the user's click;
+            // an awaited availability probe here would lose user activation.
+            transport = await Transport.request({ ...payload, signal, ...(device ? { device } : {}) });
+            if (signal.aborted) throw new ProtocolError('Connection cancelled before HELLO', 'CANCELLED');
+            session = new ProgrammingSession(transport, { selectedModel: payload.selectedModel });
+            state.session = session; state.sessionId = crypto.randomUUID(); watchSession(session);
+            session.onEvent(event => { if (state.session === session) receiveLiveEvent(event); });
+            const identity = await session.connect({ signal });
+            if (signal.aborted) throw new ProtocolError('Connection cancelled after HELLO', 'CANCELLED');
+            if (!session.connected) throw session.lastError ?? new ProtocolError('Device disconnected after HELLO', 'DISCONNECTED');
+            state.connectionState = 'connected';
             log(`已收到固件 ${identity.firmware}，参数版本 ${identity.paramsVersion}。HELLO 已同步 RTC。${identity.writeEnabled ? '可以读取并建立配置基线。' : '当前身份或保护状态不允许写入。'}`, identity.writeEnabled ? 'success' : 'warning');
             if (!identity.modelReportedByDevice) log('协议未返回独立机型字符串；当前配置基于你明确选择的 UV-K10 Pro，并核对固件版本。');
-          } catch (error) { await session.close().catch(() => {}); state.connectionState = 'error'; throw error; }
+          } catch (error) {
+            if (session) await session.close().catch(() => {});
+            else if (transport) await transport.close().catch(() => {});
+            if (state.session === session) { state.session = null; state.sessionId = null; }
+            state.connectionState = error.code === 'CANCELLED' || error.name === 'AbortError' ? 'disconnected' : 'error';
+            throw error;
+          }
         });
       case 'authenticate':
         return await runBusy('验证设备密码', async signal => {
@@ -635,8 +670,15 @@ async function action(type, payload = {}) {
           } finally { payload.currentPassword = ''; payload.newPassword = ''; payload.confirmPassword = ''; }
         });
       case 'disconnect':
-        await state.session?.close(); state.session = null; state.sessionId = null; state.connectionState = 'disconnected'; state.plan = null;
-        log('已断开连接；本地工作区仍可编辑与导出。'); render(); return;
+        return await runBusy('断开设备连接', async () => {
+          const session = state.session;
+          await session?.close();
+          if (state.session === session) {
+            state.session = null; state.sessionId = null; state.connectionState = 'disconnected'; state.connectionError = '';
+            state.plan = null; state.aprsPreview = null;
+          }
+          log('已断开连接；本地工作区仍可编辑与导出。');
+        });
       case 'read': {
         const session = needSession();
         if (!await replaceAllowed()) return false;
@@ -724,7 +766,11 @@ async function action(type, payload = {}) {
         }
         else if (payload.format === 'nor') download(filename('bin'), exportNor(ws));
         else if (payload.format === 'csv') download(filename('channels.csv'), exportChannelsCsv(ws), 'text/csv;charset=utf-8');
-        else if (payload.format === 'cps-csv') download(filename('cps-22.csv'), exportCpsCsv(ws), 'text/csv;charset=utf-8');
+        else if (payload.format === 'cps-csv') {
+          const file = exportCpsCsvFile(ws, { language: payload.language ?? 'en', encoding: payload.encoding ?? 'utf-8' });
+          download(filename(`cps-22-${file.language}-${file.encoding}.csv`), file.data, file.mimeType);
+          log(`已按${file.language === 'zh' ? '中文' : '英文'} CPS 界面语言导出 ${file.encoding.toUpperCase()} 文件。`);
+        }
         else if (payload.format === 'radio-csv') download(filename(`${payload.chip ?? 'si4732'}.csv`), exportRadioCsv(ws, payload.chip ?? 'si4732'), 'text/csv;charset=utf-8');
         else throw new Error('不支持的导出格式。');
         log('已生成本地下载；工作区编辑仍保留。'); return;
@@ -832,12 +878,20 @@ async function action(type, payload = {}) {
       default: throw new Error(`未实现的操作：${type}`);
     }
   } catch (error) {
+    const connectionAction = ['connect', 'discover-ble', 'read', 'write', 'send-aprs', 'sync-location'].includes(type);
+    const cancelled = error.code === 'CANCELLED' || error.name === 'AbortError';
+    const message = connectionAction ? formatConnectionError(error, type === 'discover-ble' ? 'ble' : state.transport) : error.message;
     if (['connect', 'read', 'write', 'send-aprs', 'sync-location'].includes(type)) {
-      state.connectionError = error.message;
-      if (state.session && !state.session.connected) state.connectionState = 'error';
+      state.connectionError = message;
+      if (type === 'connect' || (state.session && !state.session.connected)) state.connectionState = cancelled ? 'disconnected' : 'error';
       render();
     }
-    log(error.message, 'error'); throw error;
+    log(message, cancelled ? 'info' : 'error');
+    if (message !== error.message) {
+      const displayed = new Error(message, { cause: error }); displayed.code = error.code;
+      displayed.mayHaveModifiedDevice = error.mayHaveModifiedDevice; throw displayed;
+    }
+    throw error;
   }
 }
 

@@ -1,6 +1,57 @@
 /* SPDX-License-Identifier: MIT */
 @layer base, layout, components, views, responsive;
 
+@layer components {
+  .connection-environment{margin-bottom:18px;padding:14px 16px;border:1px solid var(--border);border-radius:9px;background:var(--soft);font-size:.8125rem;line-height:1.7}
+  .connection-environment>div{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:5px}
+  .connection-environment p{color:var(--muted)}
+  .connection-environment .connection-environment-warning{margin-top:7px;color:#965b23}
+  .connection-recommended{display:inline-block;margin-left:7px;padding:1px 5px;border-radius:4px;background:#ddf0f5;color:#176987;font-size:.65rem;vertical-align:middle}
+  .connection-modal .connection-option{min-width:0;overflow-wrap:anywhere}
+  .connection-modal .connection-option:disabled{opacity:.78}
+  .ble-connect-guide{padding:16px;border:1px solid #d6e8ef;border-radius:9px;background:#f2f9fc;color:#426b82;font-size:.8125rem;line-height:1.75}
+  .ble-guide-heading{display:flex;align-items:center;gap:9px;color:#285f7c}
+  .ble-connect-guide ol{padding-left:23px;margin:10px 0 0}
+  .ble-connect-guide li+li{margin-top:5px}
+  .connection-modal .connection-advanced{padding:14px 0;border-bottom:1px solid var(--border);margin-top:9px}
+  .connection-modal .connection-advanced>summary{font-size:.8125rem;line-height:1.7;padding:4px 0}
+  .connection-advanced>p{margin-top:9px}
+  .ble-profile-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:15px}
+  .ble-discovery-pending{padding:12px 0;color:var(--blue);font-size:.8125rem}
+  .ble-discovery-report{margin-top:18px;padding:14px;border:1px solid var(--border);border-radius:8px;background:var(--soft);font-size:.8125rem;line-height:1.7;min-width:0}
+  .ble-discovery-report h3{font-size:.875rem;margin-bottom:6px}
+  .ble-characteristics{list-style:none;padding:0;margin:12px 0 0}
+  .ble-characteristics li{padding:10px 0;border-top:1px solid var(--border);min-width:0}
+  .ble-characteristics code{font-size:.75rem;overflow-wrap:anywhere;word-break:break-word}
+  .ble-property-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+  .cps-csv-options{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;width:100%;min-width:0}
+  .cps-csv-options label{display:flex;flex-direction:column;gap:6px;min-width:0;font-size:.75rem;color:var(--muted)}
+  .cps-csv-options select{width:100%;min-width:0}
+}
+
+@layer responsive {
+  @media(max-width:600px){
+    .connection-modal{width:calc(100vw - 20px);max-height:calc(100dvh - 20px)}
+    .connection-modal .modal-header,.connection-modal .modal-body,.connection-modal .modal-footer{padding-left:18px;padding-right:18px}
+    .connection-modal .connection-options{grid-template-columns:1fr;gap:8px;margin-bottom:17px}
+    .connection-modal .connection-option{display:grid;grid-template-columns:26px minmax(0,1fr);column-gap:11px;row-gap:3px;padding:12px 14px}
+    .connection-modal .connection-option>[data-icon]{grid-column:1;grid-row:1/3;align-self:center}
+    .connection-modal .connection-option>strong,.connection-modal .connection-option>span:last-child{grid-column:2;font-size:.8125rem}
+    .connection-modal .connection-option svg{margin-bottom:0}
+    .connection-modal .connection-advanced .form-grid{grid-template-columns:1fr}
+    .connection-modal .field-control{font-size:16px;min-height:44px}
+    .connection-modal .button,.connection-modal .connection-advanced>summary{min-height:44px}
+    .connection-modal .modal-footer .button-primary{flex:1}
+    .connection-modal .model-confirm{align-items:flex-start;line-height:1.75}
+    .connection-modal .model-confirm input{margin-top:5px;flex-shrink:0}
+    .connection-environment>div{flex-wrap:wrap;gap:5px}
+    .ble-profile-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+    .ble-profile-actions .button{white-space:normal;min-width:0;padding:8px}
+    .tool-card .cps-csv-options{grid-column:1/-1;margin-top:12px}
+    .tool-card .cps-csv-options+p{grid-column:1/-1}
+  }
+}
+
 @layer views {
   .live-grid{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(280px,1fr);gap:20px;margin:20px 0;align-items:start}
   .live-panel{padding:24px;min-width:0}.live-panel h2{margin:0 0 12px}.live-panel .form-grid{margin:18px 0}

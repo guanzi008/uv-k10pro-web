@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 import { PROFILE, READ_REGIONS, WRITE_RANGES } from './profile.mjs';
 import { MemoryWorkspace, covers, equalBytes } from './workspace.mjs';
-import { hex, unhex, integer, formatMHz, parseMHz, visibleText } from './encoding.mjs';
+import { hex, unhex, integer, formatMHz, parseMHz, visibleText, encodeText } from './encoding.mjs';
 import { readChannel, patchChannel, CHANNEL_COUNT } from './channel-codec.mjs';
 import { RADIO_CHIPS, RADIO_BANKS, decodeRadioBank, patchRadioStation } from './radio-codec.mjs';
 import { BAND_PLAN_COVERAGE, deriveChannelAttribute } from './band-codec.mjs';
@@ -156,36 +156,78 @@ export const CPS_HEADERS = ['No.', 'Name', 'RX Freq[MHZ]', 'TX Freq[MHZ]', 'QT E
 export const CPS_HEADERS_ZH = ['序号', '名称', '接收频率[MHZ]', '发射频率[MHZ]', '亚音编码类型', '亚音编码',
   '亚音解码类型', '亚音解码', '带宽', '功率', '繁忙禁发', '扫描列表', 'Demode', '倒频',
   '静噪', '加密', '信令解码', 'PTTID', '信令系统', '信标源', 'APRS PTT控制', 'APRS发射信道'];
-const toneNames = ['Null', 'Ctcss', 'NDCS', 'IDCS'];
 const toneValue = tone => tone.kind === 0 ? '' : tone.kind === 1 ? `${Math.floor(tone.value / 10)}.${tone.value % 10}` : tone.value.toString(8).padStart(3, '0');
-const boolNames = ['OFF', 'ON'];
-const powerNames = ['LowPower', 'HighPower', 'UltraHighPower'];
-const pttNames = ['OFF', 'Start', 'End', 'Start&End'];
-const aprsPttNames = ['Null', 'Start', 'End'];
+// CPS validates cell labels against its selected UI language. Headers alone do
+// not make an English export usable in the Chinese CPS UI (or vice versa).
+const CPS_CSV_LABELS = Object.freeze({
+  en: Object.freeze({ headers: CPS_HEADERS, tone: ['Null', 'Ctcss', 'NDCS', 'IDCS'],
+    bool: ['OFF', 'ON'], power: ['LowPower', 'HighPower', 'UltraHighPower'],
+    ptt: ['OFF', 'Start', 'End', 'Start&End'], aprsPtt: ['Null', 'Start', 'End'],
+    scanAll: 'Scan all CH', empty: 'Null', current: 'Current Channel' }),
+  zh: Object.freeze({ headers: CPS_HEADERS_ZH, tone: ['无', '模拟亚音', '数字亚音', '反向数字亚音'],
+    bool: ['关闭', '打开'], power: ['低功率', '高功率', '超高功率'],
+    ptt: ['关闭', '开始', '结束', '开始和结束'], aprsPtt: ['无', '开始', '结束'],
+    scanAll: '扫描所有信道', empty: '无', current: '当前信道' }),
+});
 function enumText(values, value, label) {
   if (values[value] === undefined) throw new Error(`${label} 原始枚举 ${value} 不能无损转换为当前官方 CSV。`);
   return values[value];
 }
-export function exportCpsCsv(workspace) {
+export function exportCpsCsv(workspace, { language = 'en' } = {}) {
+  if (!Object.hasOwn(CPS_CSV_LABELS, language)) throw new Error('CPS CSV 语言只能选择 en（英文）或 zh（中文）。');
+  const labels = CPS_CSV_LABELS[language];
   workspace.require(0, 999 * 64); workspace.require(0x11000, 999);
-  const rows = [CPS_HEADERS];
+  const rows = [labels.headers];
   for (let index = 0; index < 999; index++) {
     const c = readChannel(workspace.data, index);
     if (c.deleted) { rows.push([index + 1, ...Array(21).fill('')]); continue; }
     if (c.attribute >= 7) throw new Error(`信道 ${index + 1} 的原始属性含 CPS 不读取的值，拒绝丢失属性。请用无损 CSV 或 .k10。`);
     if (c.modulation === 2 || c.modulation === 3) throw new Error(`信道 ${index + 1} 是固件 SSB/CW；当前 CPS 与参考固件的枚举不一致，拒绝生成会错写模式的官方 CSV。请用无损 CSV 或 .k10。`);
+    if (![0, 1, 2].includes(c.offset_direction)) throw new Error(`信道 ${index + 1} 的频差方向原始值 ${c.offset_direction} 未知；拒绝将固件回退频率导出为实际发射频率。请用无损 CSV 或 .k10。`);
     if (c.rx_tone.kind > 3 || c.tx_tone.kind > 3) throw new Error(`信道 ${index + 1} 的 U23/U24 亚音不在 CPS 22 列枚举中。`);
     if (!c.rx_tone.valid || !c.tx_tone.valid) throw new Error(`信道 ${index + 1} 包含无效亚音原始值，拒绝转换为官方 CSV。`);
     rows.push([index + 1, c.name, formatMHz(c.rx_frequency_hz), formatMHz(c.derived_tx_frequency_hz_before_reverse),
-      enumText(toneNames, c.tx_tone.kind, 'TX tone'), toneValue(c.tx_tone), enumText(toneNames, c.rx_tone.kind, 'RX tone'), toneValue(c.rx_tone),
-      enumText(['25K', '12.5K'], c.bandwidth, '带宽'), enumText(powerNames, c.power, '功率'), enumText(boolNames, c.busy_lockout, '繁忙禁发'),
-      enumText({ ...Object.fromEntries(Array.from({ length: 32 }, (_, i) => [i, String(i + 1)])), 32: 'Scan all CH', 255: 'Null' }, c.scan_list, '扫描列表'), enumText({ 0: 'FM', 1: 'AM', 3: 'CW' }, c.modulation, '调制'),
-      enumText(boolNames, c.reverse, '倒频'), c.squelch, c.scrambler === 0 ? 'OFF' : c.scrambler,
-      enumText(boolNames, c.signaling_decode, '信令解码'), enumText(pttNames, c.ptt_id, 'PTTID'),
-      enumText(['DTMF', '5TONE'], c.signaling_system, '信令'), enumText(boolNames, c.aprs_receive, 'BeaconSrc'),
-      enumText(aprsPttNames, c.aprs_ptt, 'APRS PTT'), enumText(['Current Channel', '1', '2', '3', '4', '5', '6', '7', '8'], c.aprs_tx_channel, 'APRS 发射信道')]);
+      enumText(labels.tone, c.tx_tone.kind, 'TX tone'), toneValue(c.tx_tone), enumText(labels.tone, c.rx_tone.kind, 'RX tone'), toneValue(c.rx_tone),
+      enumText(['25K', '12.5K'], c.bandwidth, '带宽'), enumText(labels.power, c.power, '功率'), enumText(labels.bool, c.busy_lockout, '繁忙禁发'),
+      enumText({ ...Object.fromEntries(Array.from({ length: 32 }, (_, i) => [i, String(i + 1)])), 32: labels.scanAll, 255: labels.empty }, c.scan_list, '扫描列表'), enumText({ 0: 'FM', 1: 'AM' }, c.modulation, '调制'),
+      enumText(labels.bool, c.reverse, '倒频'), c.squelch, c.scrambler === 0 ? labels.bool[0] : c.scrambler,
+      enumText(labels.bool, c.signaling_decode, '信令解码'), enumText(labels.ptt, c.ptt_id, 'PTTID'),
+      enumText(['DTMF', '5TONE'], c.signaling_system, '信令'), enumText(labels.bool, c.aprs_receive, 'BeaconSrc'),
+      enumText(labels.aprsPtt, c.aprs_ptt, 'APRS PTT'), enumText([labels.current, '1', '2', '3', '4', '5', '6', '7', '8'], c.aprs_tx_channel, 'APRS 发射信道')]);
   }
   return stringifyCsv(rows);
+}
+
+/** File bytes are selected explicitly: language and encoding are independent.
+ * GB2312 is not a claim that every CPS installation uses this Windows code
+ * page. Reject the few mappings that a common GBK/GB18030 reader would change. */
+export function exportCpsCsvFile(workspace, { language = 'en', encoding = 'utf-8' } = {}) {
+  if (!['utf-8', 'gb2312'].includes(encoding)) throw new Error('CPS CSV 编码只能选择 utf-8 或 gb2312。');
+  const text = exportCpsCsv(workspace, { language });
+  let data;
+  if (encoding === 'utf-8') data = new TextEncoder().encode(text);
+  else {
+    // The standard text helper has a bounded allocation. Encode finite chunks,
+    // retaining CRLF and CSV quoting, without a UTF-8 BOM or trailing NULs.
+    const parts = [];
+    let chunk = '', length = 0, total = 0;
+    const flush = () => {
+      if (!chunk) return;
+      const part = encodeText(chunk, length, 'gb2312');
+      parts.push(part); total += part.length; chunk = ''; length = 0;
+    };
+    for (const ch of text.slice(1)) {
+      chunk += ch; length += ch.codePointAt(0) < 128 ? 1 : 2;
+      if (length >= 2048) flush();
+    }
+    flush();
+    data = new Uint8Array(total);
+    let offset = 0;
+    for (const part of parts) { data.set(part, offset); offset += part.length; }
+    if (new TextDecoder('gb18030', { fatal: true }).decode(data) !== text.slice(1))
+      throw new Error('此 CSV 含 GB2312 与常用 Windows 中文编码解释不同的字符；请改用 UTF-8，避免名称被静默替换。');
+  }
+  return { data, language, encoding, mimeType: `text/csv;charset=${encoding}` };
 }
 
 function strictInt(value, min, max, label) {

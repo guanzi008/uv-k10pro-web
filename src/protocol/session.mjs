@@ -30,14 +30,28 @@ export class ProgrammingSession {
     if (!Number.isFinite(this.options.timeoutMs) || this.options.timeoutMs < 1)
       throw new TypeError('timeoutMs must be positive');
     this.state = 'idle'; this.identity = null; this.authenticated = false; this.pending = null; this.sequence = Promise.resolve();
-    this.diagnostics = { requests: 0, replies: 0, ignoredReplies: 0, invalidFrames: 0, events: 0, invalidEvents: 0, listenerErrors: 0 };
-    this.eventListeners = new Set(); this.baselineGeneration = 0;
+    this.diagnostics = { requests: 0, replies: 0, ignoredReplies: 0, invalidFrames: 0, events: 0, invalidEvents: 0, listenerErrors: 0, stateListenerErrors: 0 };
+    this.eventListeners = new Set(); this.stateListeners = new Set(); this.baselineGeneration = 0;
     this.parser = new FrameStreamParser({ ...this.profile, direction: 'response', onError: error => {
       this.diagnostics.invalidFrames++; this._fault(error);
     } });
   }
   get connected() { return this.state === 'connected'; }
   get writeEnabled() { return Boolean(this.connected && this.identity?.writeEnabled); }
+  onStateChange(listener) {
+    if (typeof listener !== 'function') throw new TypeError('State listener must be a function');
+    this.stateListeners.add(listener); return () => this.stateListeners.delete(listener);
+  }
+  _setState(state, error = null) {
+    if (this.state === state) return;
+    const previousState = this.state; this.state = state;
+    const change = Object.freeze({ state, previousState, error, connected: this.connected, writeEnabled: this.writeEnabled });
+    for (const listener of this.stateListeners) {
+      try {
+        Promise.resolve(listener(change)).catch(() => { this.diagnostics.stateListenerErrors++; });
+      } catch { this.diagnostics.stateListenerErrors++; }
+    }
+  }
   onEvent(listener) {
     if (typeof listener !== 'function') throw new TypeError('Event listener must be a function');
     this.eventListeners.add(listener); return () => this.eventListeners.delete(listener);
@@ -72,7 +86,7 @@ export class ProgrammingSession {
   }
   _fault(error) {
     if (['closed', 'error'].includes(this.state)) return;
-    this.state = 'error'; this.lastError = error;
+    this.lastError = error; this._setState('error', error);
     if (this.pending) this.pending.reject(error);
     // Close rather than reuse a stream with a possible delayed/stale reply.
     this.closePromise ??= Promise.resolve().then(() => this.transport.close()).catch(() => {});
@@ -132,10 +146,10 @@ export class ProgrammingSession {
       }
       uint(this.sessionToken, 32, 'session token');
       const hello = buildHello(this.sessionToken, utcSeconds, this.profile);
-      this.state = 'connecting'; this.readerTask = this._reader();
+      this._setState('connecting'); this.readerTask = this._reader();
       const found = await this._exchange(hello, parseHelloReply, { signal });
       this._acceptHello(found, utcSeconds);
-      this.state = 'connected'; return this.identity;
+      this._setState('connected'); return this.identity;
     });
   }
   _acceptHello(found, utcSeconds) {
@@ -386,7 +400,7 @@ export class ProgrammingSession {
     });
   }
   async close() {
-    this.state = 'closed';
+    this._setState('closed', this.lastError ?? null);
     this.eventListeners.clear();
     this.pending?.reject(new ProtocolError('Session closed', 'DISCONNECTED'));
     this.closePromise ??= Promise.resolve().then(() => this.transport.close());

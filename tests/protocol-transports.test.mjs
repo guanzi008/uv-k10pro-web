@@ -15,7 +15,10 @@ test('Web Serial opens stock settings, transfers arbitrary binary chunks, and re
   assert.equal(calls[0][1].baudRate, 38400); assert.equal(calls[0][1].flowControl, 'none');
   incoming.enqueue(Uint8Array.of(0, 255, 171)); assert.deepEqual(await transport.read(), Uint8Array.of(0, 255, 171));
   await transport.write(Uint8Array.of(205, 0)); assert.deepEqual(written, [Uint8Array.of(205, 0)]);
-  const pendingRead = transport.read(); await transport.close(); assert.equal(await pendingRead, null); assert.equal(calls.at(-1)[0], 'close');
+  const pendingRead = transport.read(); await transport.close(); assert.equal(transport.opened, false);
+  assert.equal(await pendingRead, null);
+  // Logical close is immediate; stream lock release and native close finish in the background.
+  await new Promise(resolve => setImmediate(resolve)); assert.equal(calls.at(-1)[0], 'close');
 });
 
 test('WebUSB validates CDC descriptors and uses numeric endpoint plus exact CDC line coding', async () => {

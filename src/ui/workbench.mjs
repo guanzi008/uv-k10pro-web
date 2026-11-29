@@ -129,6 +129,7 @@ export function mountWorkbench({onAction} = {}) {
     recordQueries:{vfo:'',contacts:'',messages:''},recordPages:{vfo:0,contacts:0,messages:0},
     aprsDraft:{destination:'',destinationSsid:'0',source:'',sourceSsid:'0',addressee:'',path:'',text:''},
     locationDraft:{latitude:'',longitude:'',altitudeMeters:'0'},locationNote:'',
+    cpsCsv:{language:'en',encoding:'utf-8'},
   };
   let model = {
     workspace:{id:'empty',name:'尚未载入',mode:'empty',bytes:0,dirtyBytes:0,modifiedCount:0,complete:false},
@@ -139,6 +140,10 @@ export function mountWorkbench({onAction} = {}) {
   };
   let workspaceId = 'empty';
   let confirmResolve = null;
+  let connectionDialogGeneration = 0;
+  let refreshConnectionControls = () => {};
+  let writePreviewGeneration = 0;
+  let refreshWritePreview = () => {};
 
   document.querySelectorAll('[data-icon]').forEach(el=>{
     const name=el.getAttribute('data-icon');
@@ -207,6 +212,8 @@ export function mountWorkbench({onAction} = {}) {
 
   function setBusy(busy,label='正在处理') {
     state.busy=Boolean(busy);state.busyLabel=label;
+    refreshConnectionControls();
+    refreshWritePreview();
     renderChrome();
     // Refresh table edit controls as well as toolbar buttons. Dialogs are
     // outside view-host and remain intact; focused search fields are restored.
@@ -252,6 +259,7 @@ export function mountWorkbench({onAction} = {}) {
     byId('authenticate-button').hidden=!connected||!c.passwordRequired;
     byId('authenticate-button').disabled=state.busy;
     byId('connect-button').querySelector('span:last-child').textContent=connected?'断开连接':'连接设备';
+    byId('connect-button').setAttribute('aria-label',connected?'断开连接':'连接设备');
     byId('connect-button').disabled=state.busy||c.state==='connecting';
     byId('read-button').disabled=!connected||state.busy||Boolean(c.passwordRequired);
     byId('read-button').title=c.passwordRequired?'请先输入设备密码完成认证':'读取本次设备配置';
@@ -630,7 +638,15 @@ export function mountWorkbench({onAction} = {}) {
       ['file','官方 CPS 项目','导入和导出 UV-K10 Pro CPS 0.56 的 DAT 文件；保留原文件未知内容，缺失配置时拒绝导出。','导出官方 DAT','cps-dat'],
       ['layers','本次修改','审阅更改涉及的记录、地址和字节，再决定是否写入。','审阅写入差分','preview'],
     ];
-    fragment.append(element('section',{class:'card-grid'},...cards.map(([glyph,title,message,label,format])=>element('article',{class:'tool-card'},element('div',{class:'tool-card-icon'},icon(glyph)),element('h3',{},title),element('p',{},message),button(label,()=>invoke(format==='preview'?'preview-write':'export',format==='preview'?{}:{format}),{small:true,disabled:state.busy||(format==='preview'&&!Number(w.dirtyBytes))})))));
+    fragment.append(element('section',{class:'card-grid'},...cards.map(([glyph,title,message,label,format])=>{
+      const card=element('article',{class:'tool-card'},element('div',{class:'tool-card-icon'},icon(glyph)),element('h3',{},title),element('p',{},message));
+      if(format==='cps-csv')card.append(element('div',{class:'cps-csv-options'},
+        element('label',{},element('span',{},'官方 CPS 语言'),selectControl('CPS CSV 语言',[{value:'en',label:'英文 CPS'},{value:'zh',label:'中文 CPS'}],state.cpsCsv.language,value=>{state.cpsCsv.language=value;},{disabled:state.busy})),
+        element('label',{},element('span',{},'文件编码'),selectControl('CPS CSV 编码',[{value:'utf-8',label:'UTF-8'},{value:'gb2312',label:'GB2312 · 中文兼容'}],state.cpsCsv.encoding,value=>{state.cpsCsv.encoding=value;},{disabled:state.busy}))),
+        element('p',{class:'field-help'},'按目标 CPS 的界面语言选择；旧版中文软件可选 GB2312。无法表示的文字会提示，不替换成问号。'));
+      card.append(button(label,()=>invoke(format==='preview'?'preview-write':'export',format==='preview'?{}:format==='cps-csv'?{format,...state.cpsCsv}:{format}),{small:true,disabled:state.busy||(format==='preview'&&!Number(w.dirtyBytes))}));
+      return card;
+    })));
     fragment.append(element('div',{class:'subsection-heading backup-heading'},element('div',{},element('h2',{},'字节差分',element('span',{class:'record-count-subtle'},`${model.changes.length} 项`)),element('p',{},'以导入或读取时的基线为参照。未知字段保持原样。')),
       button('撤销',()=>invoke('undo'),{small:true,disabled:state.busy||!w.canUndo}),button('重做',()=>invoke('redo'),{small:true,disabled:state.busy||!w.canRedo}),
       button('撤销全部修改',()=>invoke('discard-changes'),{tone:'danger-outline',small:true,iconName:'refresh',disabled:state.busy||!Number(w.dirtyBytes)})));
@@ -675,6 +691,7 @@ export function mountWorkbench({onAction} = {}) {
     // target identity or writable gate. Callers normally provide full objects.
     model.workspace={mode:'empty',bytes:0,dirtyBytes:0,modifiedCount:0,...model.workspace};
     model.connection={state:'disconnected',writable:false,...model.connection};
+    refreshWritePreview();
     if((model.connection.state!=='connected'||!model.connection.passwordRequired)&&byId('authentication-dialog').open)byId('authentication-dialog').close();
     for(const name of ['channels','vfos','contacts','messages','settingsGroups','scans','changes','logs'])if(!Array.isArray(model[name]))model[name]=[];
     const nextId=model.workspace.id||`${model.workspace.mode}:${model.workspace.name}:${model.workspace.bytes}`;
@@ -712,34 +729,71 @@ export function mountWorkbench({onAction} = {}) {
 
   function openConnection() {
     const dialog=byId('connection-dialog');
+    const generation=++connectionDialogGeneration;
+    const isCurrent=()=>generation===connectionDialogGeneration&&dialog.open;
     dialog.replaceChildren(modalHeader('连接 UV-K10 Pro','connection-dialog-title','选择当前浏览器可用的连接方式。',dialog));
     const form=element('form'),body=element('div',{class:'modal-body'}),options=element('div',{class:'connection-options',role:'group','aria-label':'连接方式'});
     const available=model.capabilities||{};
-    let transport=['serial','usb','ble'].find(key=>available[key])||'serial';
+    const preferred=available.recommendedTransport||(available.platform==='android'?'ble':'serial');
+    const order=available.platform==='android'?['ble','serial','usb']:['serial','usb','ble'];
+    let transport=available[preferred]?preferred:order.find(key=>available[key]);
     const methods=[['serial','plug','串口写频','USB 写频线'],['usb','usb','原生 USB','USB CDC 接口'],['ble','bluetooth','蓝牙','K10 Pro / K8 预设']];
-    const details=element('div');
+    const details=element('div',{class:'connection-method-details'});
     const modelConfirmed=element('input',{type:'checkbox',id:'connection-model-confirm',required:true});
     const submit=element('button',{type:'submit',class:'button button-primary'},icon('plug'),element('span',{},'选择设备并连接'));
     const fields={baudRate:'38400',serviceUuid:'',writeUuid:'',notifyUuid:'',writeMode:'withResponse',mtuPayload:'20',wireMode:'',responseChecksum:'',
       writeStrategy:'chunked',interWriteDelayMs:0,lengthConvention:'cps-0.56',...(available.defaultBleProfile||{})};
-    let discovered=null;
-    function updateSubmit(){submit.disabled=!available[transport]||state.busy||!modelConfirmed.checked;}
+    let discovered=null,inspecting=false,submitting=false,advancedOpen=!available.defaultBleProfile;
+    const originalDisabled=new WeakMap();
+    function updateSubmit(){
+      if(generation!==connectionDialogGeneration)return;
+      const busy=state.busy||inspecting||submitting;
+      submit.disabled=!available[transport]||busy||!modelConfirmed.checked;
+      modelConfirmed.disabled=busy;
+      options.querySelectorAll('button').forEach(control=>{control.disabled=busy||!available[control.dataset.transport];});
+      for(const control of details.querySelectorAll('input,select,button')){
+        if(!originalDisabled.has(control))originalDisabled.set(control,control.disabled);
+        control.disabled=busy||originalDisabled.get(control);
+      }
+    }
+    refreshConnectionControls=updateSubmit;
     modelConfirmed.addEventListener('change',updateSubmit);
+    dialog.addEventListener('close',()=>{
+      if(generation!==connectionDialogGeneration)return;
+      connectionDialogGeneration++;refreshConnectionControls=()=>{};
+      if(inspecting)void invoke('cancel',{source:'ble-discovery-dialog'});
+    },{once:true});
+    form.addEventListener('invalid',event=>{
+      const advanced=event.target.closest('details.connection-advanced');
+      if(advanced){advanced.open=true;advancedOpen=true;}
+    },true);
     function choose(method,{collect=true}={}){
+      if(inspecting||submitting)return;
+      const previousAdvanced=details.querySelector('details.connection-advanced');
+      if(previousAdvanced)advancedOpen=previousAdvanced.open;
       if(collect)Object.assign(fields,collectFields(details));transport=method;
       options.querySelectorAll('button').forEach(el=>{el.classList.toggle('is-active',el.dataset.transport===transport);el.setAttribute('aria-pressed',String(el.dataset.transport===transport));});
-      details.replaceChildren();updateSubmit();
-      if(transport==='serial')details.append(buildFields([{key:'baudRate',label:'串口波特率',type:'select',value:fields.baudRate,options:[{value:38400,label:'38400 · 目标 CPS 默认'},{value:115200,label:'115200 · 高级配置'}],help:'选择与设备当前写频接口一致的速率。'}],{},'connect'));
-      if(transport==='usb')details.append(element('div',{class:'info-banner'},icon('usb'),element('span',{},'浏览器将请求设备访问权限。USB 标识仅用于筛选，连接后仍需核对型号与固件回复。')));
+      details.replaceChildren();
+      if(!transport)details.append(element('div',{class:'info-banner warning'},icon('info'),element('span',{},'当前环境暂不能连接设备，仍可导入备份、整理信道和导出文件。请在支持设备访问的浏览器中直接打开本站。')));
+      if(transport==='serial'){
+        if(available.serialReason)details.append(element('div',{class:'info-banner'},icon('plug'),element('span',{},available.serialReason)));
+        details.append(buildFields([{key:'baudRate',label:'串口波特率',type:'select',value:fields.baudRate,options:[{value:38400,label:'38400 · 目标 CPS 默认'},{value:115200,label:'115200 · 高级配置'}],help:'选择与设备当前写频接口一致的速率。'}],{},'connect'));
+      }
+      if(transport==='usb')details.append(element('div',{class:'info-banner'},icon('usb'),element('span',{},available.usbReason||'连接支持的 USB CDC 接口，安卓设备需支持 USB 主机 / OTG。浏览器将弹窗请求访问权限。')));
       if(transport==='ble'){
-        details.append(element('div',{class:'info-banner'},icon('info'),element('span',{},available.bleReason||'请使用 UV-K10 Pro / K8 的服务与特征配置，并核对设备本体型号。')));
+        const matchesPreset=available.defaultBleProfile&&Object.entries(available.defaultBleProfile).every(([key,value])=>String(fields[key])===String(value));
+        details.append(element('section',{class:'ble-connect-guide','aria-label':'蓝牙连接步骤'},
+          element('div',{class:'ble-guide-heading'},icon('bluetooth'),element('strong',{},matchesPreset?'使用 K10 Pro 蓝牙预设':'使用自定义蓝牙配置')),
+          element('ol',{},element('li',{},'开启电台和手机 / 电脑的蓝牙。'),element('li',{},'让官方 App 或其他页面断开这台电台，再在浏览器弹窗中选择它。'),element('li',{},'保持网页在前台；连接后先读取配置，再编辑和写入。'))));
         const current=discovered?.serviceUuid===fields.serviceUuid?discovered:null;
         const characteristicField=(key,label,predicate)=>current?{key,label,type:'select',value:fields[key],required:true,
           options:[{value:'',label:'请选择特征'},...current.characteristics.filter(predicate).map(item=>({value:item.uuid,label:item.uuid}))]}:{key,label,type:'text',value:fields[key],required:true};
-        details.append(buildFields([
+        const advanced=element('details',{class:'connection-advanced'});advanced.open=advancedOpen;
+        advanced.append(element('summary',{},'蓝牙高级设置与服务检查'),element('p',{class:'field-help'},'通常可直接使用 K10 预设。连接遇到问题时，再检查服务或导入已核对的连接配置。'));
+        advanced.append(buildFields([
           {key:'serviceUuid',label:'服务 UUID',type:'text',value:fields.serviceUuid,required:true,placeholder:'同型号确认的服务 UUID'},
-          characteristicField('writeUuid','写入特征 UUID',item=>item.properties.write||item.properties.writeWithoutResponse),
-          characteristicField('notifyUuid','通知特征 UUID',item=>item.properties.notify||item.properties.indicate),
+          characteristicField('writeUuid','写入特征 UUID',item=>fields.writeMode==='withoutResponse'?item.properties?.writeWithoutResponse:item.properties?.write),
+          characteristicField('notifyUuid','通知特征 UUID',item=>item.properties?.notify||item.properties?.indicate),
           {key:'writeMode',label:'GATT 写入方式',type:'select',value:fields.writeMode,options:[{value:'withResponse',label:'带响应'},{value:'withoutResponse',label:'无响应'}]},
           {key:'writeStrategy',label:'GATT 写入策略',type:'select',value:fields.writeStrategy,options:[{value:'whole-frame',label:'完整帧 · K8 App 方式'},{value:'chunked',label:'手工分片 · 自定义配置'}]},
           {key:'interWriteDelayMs',label:'帧间隔 / ms',type:'number',value:fields.interWriteDelayMs,min:0,max:1000,step:1,help:'K8 App 在每次完整帧写入后等待 120 ms。'},
@@ -752,37 +806,69 @@ export function mountWorkbench({onAction} = {}) {
         profileInput.addEventListener('change',async event=>{
           const file=event.target.files?.[0];event.target.value='';if(!file)return;
           const result=await invoke('import-ble-profile',{file});
-          if(result.ok){Object.assign(fields,result.result);discovered=null;choose('ble',{collect:false});}
+          if(result.ok&&isCurrent()&&!submitting){Object.assign(fields,result.result);discovered=null;choose('ble',{collect:false});}
         });
         const inspect=button('检查 BLE 服务',async()=>{
-          Object.assign(fields,collectFields(details));inspect.disabled=true;
+          if(!isCurrent()||inspecting||submitting||state.busy||!available.ble)return;
+          Object.assign(fields,collectFields(details));inspecting=true;updateSubmit();
+          const pending=element('p',{class:'ble-discovery-pending',role:'status'},'正在检查所选设备的蓝牙服务，完成后可继续连接。');
+          advanced.append(pending);
           try {
             const result=await invoke('discover-ble',{serviceUuid:fields.serviceUuid});
-            if(result.ok&&dialog.open){discovered=result.result;fields.serviceUuid=discovered.serviceUuid;
-              for(const key of ['writeUuid','notifyUuid'])if(!discovered.characteristics.some(item=>item.uuid===fields[key]))fields[key]='';
+            if(result.ok&&isCurrent()){discovered=result.result;fields.serviceUuid=discovered.serviceUuid;
+              const writable=item=>fields.writeMode==='withoutResponse'?item.properties?.writeWithoutResponse:item.properties?.write;
+              if(!discovered.characteristics.some(item=>item.uuid===fields.writeUuid&&writable(item)))fields.writeUuid='';
+              if(!discovered.characteristics.some(item=>item.uuid===fields.notifyUuid&&(item.properties?.notify||item.properties?.indicate)))fields.notifyUuid='';
+              inspecting=false;
               choose('ble',{collect:false});}
-          }finally{inspect.disabled=false;}
-        },{small:true,disabled:state.busy});
-        details.append(element('div',{class:'toolbar'},element('div',{class:'toolbar-left'},inspect,
-          available.defaultBleProfile?button('恢复 K10 预设',()=>{Object.assign(fields,available.defaultBleProfile);discovered=null;choose('ble',{collect:false});},{small:true,disabled:state.busy}):null,
-          button('导入连接配置',()=>profileInput.click(),{small:true,disabled:state.busy}),
-          button('导出连接配置',()=>{Object.assign(fields,collectFields(details));return invoke('export-ble-profile',fields);},{small:true,disabled:state.busy}))),profileInput);
-        if(current)details.append(element('p',{class:'field-help'},`发现 ${current.characteristics.length} 个特征。下拉框按实际可写/通知能力筛选；帧编码、校验和分片长度仍需由同型号证据确认。`));
+          }finally{inspecting=false;pending.remove();if(isCurrent())updateSubmit();}
+        },{small:true,disabled:!available.ble});
+        advanced.append(element('div',{class:'ble-profile-actions'},inspect,
+          available.defaultBleProfile?button('恢复 K10 预设',()=>{Object.assign(fields,available.defaultBleProfile);discovered=null;choose('ble',{collect:false});},{small:true}):null,
+          button('导入连接配置',()=>profileInput.click(),{small:true}),
+          button('导出连接配置',()=>{Object.assign(fields,collectFields(details));return invoke('export-ble-profile',fields);},{small:true})),profileInput);
+        if(current){
+          const writable=current.characteristics.filter(item=>item.properties?.write||item.properties?.writeWithoutResponse).length;
+          const notifications=current.characteristics.filter(item=>item.properties?.notify||item.properties?.indicate).length;
+          const report=element('section',{class:'ble-discovery-report','aria-label':'BLE 服务检查结果'},
+            element('h3',{},'服务检查结果'),element('p',{},`发现 ${current.characteristics.length} 个特征 · 可写 ${writable} 个 · 通知 / 指示 ${notifications} 个`),
+            element('p',{class:'field-help'},'已查看所选设备的服务，尚未开始编程。下拉框只提供与当前写入方式匹配的实际特征。'));
+          const labels={read:'可读',write:'带响应写入',writeWithoutResponse:'无响应写入',notify:'通知',indicate:'指示'};
+          report.append(element('ul',{class:'ble-characteristics'},...current.characteristics.map(item=>element('li',{},
+            element('code',{},item.uuid),element('div',{class:'ble-property-list'},...Object.entries(labels).filter(([key])=>item.properties?.[key]).map(([,label])=>pill(label,'outline')))))));
+          advanced.append(report);
+        }
+        details.append(advanced);
         const serviceInput=details.querySelector('[data-field-key="serviceUuid"]');
         serviceInput?.addEventListener('change',()=>{Object.assign(fields,collectFields(details));if(discovered&&fields.serviceUuid!==discovered.serviceUuid){discovered=null;choose('ble',{collect:false});}});
+        const writeModeInput=details.querySelector('[data-field-key="writeMode"]');
+        writeModeInput?.addEventListener('change',()=>{
+          Object.assign(fields,collectFields(details));
+          if(current){const property=fields.writeMode==='withoutResponse'?'writeWithoutResponse':'write';if(!current.characteristics.some(item=>item.uuid===fields.writeUuid&&item.properties?.[property]))fields.writeUuid='';choose('ble',{collect:false});}
+        });
       }
+      updateSubmit();
     }
-    methods.forEach(([key,glyph,label,note])=>options.append(element('button',{type:'button',class:'connection-option','data-transport':key,disabled:!available[key],'aria-pressed':String(transport===key),on:{click:()=>choose(key)}},icon(glyph),element('strong',{},label),element('span',{},available[key]?note:'当前浏览器不可用'))));
-    body.append(options,details,element('div',{class:'connection-details'},element('strong',{},'连接影响'),element('p',{},'目标协议的 HELLO 会同步设备 RTC。确认机型、核对固件回复并建立读取基线后，才开放设备写入。')),
-      element('ul',{class:'connection-help-list'},element('li',{},'当前目标：UV-K10 Pro / ENG 8.02.16；USB VID/PID、固件字符串和参数版本均不能单独唯一确认机型。'),element('li',{},'需要 HTTPS 或 localhost，并由浏览器弹窗授权设备访问。')),
+    const orderedMethods=[...methods].sort((left,right)=>order.indexOf(left[0])-order.indexOf(right[0]));
+    orderedMethods.forEach(([key,glyph,label,note])=>options.append(element('button',{type:'button',class:'connection-option','data-transport':key,disabled:!available[key],'aria-pressed':String(transport===key),on:{click:()=>choose(key)}},
+      icon(glyph),element('strong',{},label,available[key]&&key===preferred?element('span',{class:'connection-recommended'},'推荐'):null),
+      element('span',{},available[key]?note:available[`${key}Reason`]||'当前浏览器没有开放此接口'))));
+    const supported=methods.filter(([key])=>available[key]).length;
+    body.append(element('section',{class:'connection-environment','aria-label':'浏览器连接环境'},
+      element('div',{},element('strong',{},'当前浏览器'),pill(supported?`${supported} 种方式可用`:'暂不能连接',supported?'green':'outline')),
+      element('p',{},available.environmentSummary||'连接方式根据当前页面可访问的浏览器接口显示。'),
+      available.secureContext===false?element('p',{class:'connection-environment-warning'},'请使用 HTTPS 地址；手机访问电脑的普通 HTTP 局域网地址不能获得设备权限。'):null),
+      options,details,element('div',{class:'connection-details'},element('strong',{},'连接后'),element('p',{},'电台时间会随连接握手同步。先核对设备回复并读取配置，再审阅修改和写入。')),
+      element('ul',{class:'connection-help-list'},element('li',{},'本页面只用于 UV-K10 Pro。设备名称和 USB 标识不能代替机身型号确认。'),element('li',{},'浏览器会单独请求设备访问权限；取消选择不会开始读写。')),
       element('label',{class:'preview-confirm model-confirm',for:'connection-model-confirm'},modelConfirmed,element('span',{},'我已核对设备本体型号，确认将连接的是 UV-K10 Pro。')));
     form.append(body,element('footer',{class:'modal-footer'},button('取消',()=>dialog.close(),{tone:'quiet'}),submit));
     form.addEventListener('submit',event=>{
-      event.preventDefault();if(!form.reportValidity()||!modelConfirmed.checked||!available[transport]||state.busy)return;
+      event.preventDefault();if(!isCurrent()||inspecting||submitting||state.busy||!available[transport]||!form.reportValidity()||!modelConfirmed.checked)return;
       Object.assign(fields,collectFields(details));
+      submitting=true;updateSubmit();
       // Invoke synchronously inside the user's submit gesture so browser
       // device permission pickers retain transient user activation.
-      const request=invoke('connect',{transport,selectedModel:'UV-K10 Pro',modelConfirmed:true,baudRate:Number(fields.baudRate),serviceUuid:fields.serviceUuid,writeUuid:fields.writeUuid,notifyUuid:fields.notifyUuid,writeMode:fields.writeMode,mtuPayload:Number(fields.mtuPayload),wireMode:fields.wireMode,responseChecksum:fields.responseChecksum,
+      const request=invoke('connect',{transport,selectedModel:'UV-K10 Pro',modelConfirmed:true,reuseDiscoveredDevice:Boolean(discovered&&discovered.serviceUuid===fields.serviceUuid),baudRate:Number(fields.baudRate),serviceUuid:fields.serviceUuid,writeUuid:fields.writeUuid,notifyUuid:fields.notifyUuid,writeMode:fields.writeMode,mtuPayload:Number(fields.mtuPayload),wireMode:fields.wireMode,responseChecksum:fields.responseChecksum,
         writeStrategy:fields.writeStrategy,interWriteDelayMs:Number(fields.interWriteDelayMs),lengthConvention:fields.lengthConvention});
       dialog.close();void request;
     });
@@ -860,6 +946,9 @@ export function mountWorkbench({onAction} = {}) {
 
   function openWritePreview({changes=model.changes,summary,canWrite=false,reason=''}={}) {
     const dialog=byId('preview-dialog');
+    const generation=++writePreviewGeneration,previewWorkspaceId=model.workspace.id;
+    const isCurrent=()=>generation===writePreviewGeneration&&dialog.open;
+    let invalidated=false,submitting=false,eligible=false;
     dialog.replaceChildren(modalHeader('审阅写入差分','preview-title','核对本次具体修改，再确认写入当前连接的设备。',dialog));
     const body=element('div',{class:'modal-body'});
     const details=typeof summary==='object'&&summary?summary:{};
@@ -870,20 +959,44 @@ export function mountWorkbench({onAction} = {}) {
       element('div',{},element('span',{},'修改字节'),element('strong',{},`${Number(totalBytes).toLocaleString('zh-CN')} B`))));
     if(typeof summary==='string')body.append(element('div',{class:'info-banner'},icon('info'),element('span',{},summary)));
     if(details.message)body.append(element('div',{class:'info-banner'},icon('info'),element('span',{},details.message)));
-    if(!canWrite)body.append(element('div',{class:'info-banner warning'},icon('info'),element('span',{},reason||'当前仅能审阅离线差分。连接并核对目标设备、读取完整基线后才能写入。')));
-    else if(reason)body.append(element('div',{class:'info-banner'},icon('info'),element('span',{},reason)));
+    const statusText=element('span'),status=element('div',{class:'info-banner',role:'status','aria-label':'本次写入条件'},icon('info'),statusText);
+    body.append(status);
     body.append(changes.length?element('div',{class:'preview-diff-wrap'},diffTable(changes,{limit:500})):emptyState({title:'没有待写入修改',message:'工作区与读取基线一致。',iconName:'check',actions:false,compact:true}));
     const checkbox=element('input',{type:'checkbox',id:'write-review-confirm',disabled:!canWrite||!changes.length});
     body.append(element('label',{class:'preview-confirm',for:'write-review-confirm'},checkbox,element('span',{},'已核对目标设备和上述修改，确认将本次差分写入设备，并执行读回核对。')));
     const write=button('确认写入设备',async()=>{
-      if(!canWrite||!checkbox.checked||state.busy)return;
-      write.disabled=true;
-      const result=await invoke('write');
-      if(result.ok)dialog.close();else write.disabled=!checkbox.checked||state.busy;
+      refresh();
+      if(!isCurrent()||!eligible||!checkbox.checked||state.busy||submitting)return;
+      submitting=true;refresh();
+      try {
+        const result=await invoke('write');
+        if(result.ok&&isCurrent())dialog.close();
+      }finally{submitting=false;if(isCurrent())refresh();}
     },{tone:'primary',iconName:'upload',disabled:true});
-    checkbox.addEventListener('change',()=>{write.disabled=!canWrite||!checkbox.checked||state.busy||!changes.length;});
+    function refresh(){
+      if(!isCurrent())return;
+      const connectionReady=model.connection.state==='connected'&&model.connection.writable;
+      if(canWrite&&(!connectionReady||previewWorkspaceId!==model.workspace.id))invalidated=true;
+      eligible=Boolean(canWrite&&!invalidated&&connectionReady&&changes.length);
+      if(!eligible)checkbox.checked=false;
+      checkbox.disabled=!eligible||state.busy||submitting;
+      write.disabled=!eligible||!checkbox.checked||state.busy||submitting;
+      const latestReason=model.connection.reason||reason;
+      const message=invalidated
+        ?`${!connectionReady&&latestReason?`${latestReason} `:''}本次写入预览已失效。请在连接并读取设备后重新打开预览。`
+        :!canWrite||!changes.length
+          ?reason||latestReason||'当前仅能审阅离线差分。连接并核对目标设备、读取完整基线后才能写入。'
+          :reason||latestReason;
+      status.classList.toggle('warning',!eligible);status.hidden=!message;statusText.textContent=message;
+    }
+    refreshWritePreview=refresh;
+    checkbox.addEventListener('change',refresh);
+    dialog.addEventListener('close',()=>{
+      if(generation!==writePreviewGeneration)return;
+      writePreviewGeneration++;refreshWritePreview=()=>{};
+    },{once:true});
     dialog.append(body,element('footer',{class:'modal-footer'},element('span',{class:'modal-footer-note'},'收到 ACK 后仍需读回验证'),button('返回编辑',()=>dialog.close(),{tone:'quiet'}),write));
-    show(dialog);
+    show(dialog);refresh();
   }
 
   function confirm({title='确认操作',message='',confirmLabel='确认',danger=false}={}) {

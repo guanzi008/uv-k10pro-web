@@ -91,6 +91,45 @@ test('DAT reports CPS versus stock mode mismatch without remapping stored modula
   assert.equal(output[0x15], 2);
 });
 
+test('DAT compatibility inspects all seven A/B VFO pairs, including unknown mode values, without rewriting bytes', async () => {
+  const input = new Uint8Array(CPS_DAT_SIZE).fill(255);
+  for (let index = 0; index < 14; index++) {
+    const offset = 0x10000 + index * 64;
+    input.fill(0, offset, offset + 64);
+    input[offset + 0x15] = index === 13 ? 9 : index % 2 ? 3 : 2;
+  }
+  const ws = await importCpsDat(input, 'vfo-modes.dat', { modelConfirmed: true });
+  const report = inspectCpsDatExport(ws);
+  assert.equal(report.modulationIssues.length, 14);
+  assert.match(report.warnings.join('\n'), /14 个VFO/);
+  assert.match(report.warnings.join('\n'), /1 个为未知调制值/);
+  for (let index = 0; index < 14; index++) {
+    const issue = report.modulationIssues[index];
+    assert.equal(issue.kind, 'vfo'); assert.equal(issue.index, index);
+    assert.equal(issue.band, Math.floor(index / 2)); assert.equal(issue.side, index % 2);
+    assert.equal(issue.address, 0x10015 + index * 64);
+    assert.equal(issue.raw, input[issue.address]);
+    assert.equal(issue.reason, index === 13 ? 'unknown_modulation' : 'firmware_cps_enum_mismatch');
+  }
+  assert.deepEqual(await exportCpsDat(ws), input);
+});
+
+test('DAT compatibility distinguishes erased VFOs, uncovered records, and unknown active channel modes', () => {
+  const data = new Uint8Array(PROFILE.capacity).fill(255);
+  data[0x11000] = 2; data[0x15] = 8;
+  const lastVfo = 0x10000 + 13 * 64;
+  data.fill(0, lastVfo, lastVfo + 64); data[lastVfo + 0x15] = 3;
+  const ws = new MemoryWorkspace({ data, coverage: CPS_DAT_REGIONS });
+  const report = inspectCpsDatExport(ws);
+  assert.deepEqual(report.modulationIssues.map(issue => [issue.kind, issue.index, issue.raw]), [['channel', 0, 8], ['vfo', 13, 3]]);
+  const partial = new MemoryWorkspace({ data, coverage: [{ address: lastVfo, length: 64 }] });
+  assert.equal(inspectCpsDatExport(partial).supported, false);
+  assert.deepEqual(inspectCpsDatExport(partial).modulationIssues.map(issue => [issue.kind, issue.index]), [['vfo', 13]]);
+  data[lastVfo + 0x15] = 1;
+  const standard = new MemoryWorkspace({ data, coverage: [{ address: 0x10000, length: 14 * 64 }] });
+  assert.deepEqual(inspectCpsDatExport(standard).modulationIssues, []);
+});
+
 test('DAT to edited k10 to DAT retains opaque file bytes and never restores a claimed live session', async () => {
   const original = syntheticDat();
   const imported = await importCpsDat(original, 'roundtrip.dat', { modelConfirmed: true });

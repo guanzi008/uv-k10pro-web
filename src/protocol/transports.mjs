@@ -4,6 +4,104 @@ import { bytes, ProtocolError } from './frame.mjs';
 const unavailable = name => new ProtocolError(`${name} is unavailable in this browser or context`, 'API_UNAVAILABLE');
 const disconnected = () => new ProtocolError('Device transport disconnected', 'DISCONNECTED');
 const assertOpen = transport => { if (!transport.opened) throw disconnected(); };
+const cancelled = () => new ProtocolError('Connection cancelled', 'CANCELLED');
+const signalError = signal => signal?.reason instanceof ProtocolError ? signal.reason : cancelled();
+const owners = new WeakMap();
+
+// Invoke the browser chooser immediately, in the originating click/touch task.
+// The API has no chooser AbortSignal: ignore a late selection after cancellation.
+function waitForBrowser(operation, { signal, onLateValue } = {}) {
+  if (signal?.aborted) return Promise.reject(signalError(signal));
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (value, error) => {
+      if (settled) return;
+      settled = true; signal?.removeEventListener('abort', abort);
+      error ? reject(error) : resolve(value);
+    };
+    const abort = () => finish(null, signalError(signal));
+    signal?.addEventListener('abort', abort, { once: true });
+    let pending;
+    try { pending = operation(); }
+    catch (error) { finish(null, error); return; }
+    Promise.resolve(pending).then(value => {
+      if (settled) { Promise.resolve().then(() => onLateValue?.(value)).catch(() => {}); return; }
+      finish(value);
+    }, error => finish(null, error));
+  });
+}
+
+/** Logical close is immediate; unfinished native cleanup keeps its resource owned. */
+class ConnectionScope {
+  constructor(resource, { signal, timeoutMs = 30000, busyCode = 'CONNECTION_BUSY', retainPendingOpen = false } = {}, cleanup, onStop) {
+    if (signal?.aborted) throw signalError(signal);
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000)
+      throw new TypeError('Connection timeout must be 1..120000 ms');
+    const owner = owners.get(resource);
+    if (owner) throw new ProtocolError(owner.active ? 'Device connection is already in use' : 'Device connection is still closing',
+      owner.active ? busyCode : 'CONNECTION_CLOSING');
+    this.resource = resource; this.cleanup = cleanup; this.onStop = onStop;
+    this.retainPendingOpen = retainPendingOpen; this.pendingOpens = 0; this.cleaning = false; this.cleanupAgain = false;
+    this.active = true; this.controller = new AbortController(); this.parentSignal = signal;
+    owners.set(resource, this);
+    this.parentAbort = () => this.close(signalError(signal));
+    signal?.addEventListener('abort', this.parentAbort, { once: true });
+    this.timer = setTimeout(() => this.close(new ProtocolError('Device connection timed out', 'CONNECTION_TIMEOUT')), timeoutMs);
+  }
+  guard() { if (!this.active) throw this.error ?? disconnected(); }
+  canCleanNative() { const owner = owners.get(this.resource); return !owner || owner === this; }
+  releaseOwner() {
+    if (!this.active && !this.cleaning && !this.pendingOpens && owners.get(this.resource) === this) owners.delete(this.resource);
+  }
+  cleanNative() {
+    if (!this.canCleanNative()) return;
+    if (this.cleaning) { this.cleanupAgain = true; return; }
+    // Late native completion may require another close. Own that cleanup too,
+    // so no new open can race an already-issued asynchronous close operation.
+    owners.set(this.resource, this); this.cleaning = true;
+    const done = () => {
+      this.cleaning = false;
+      if (this.cleanupAgain) { this.cleanupAgain = false; this.cleanNative(); }
+      else this.releaseOwner();
+    };
+    try {
+      const pending = this.cleanup(this);
+      if (pending && typeof pending.then === 'function') Promise.resolve(pending).then(done, done);
+      else done(); // GATT disconnect is synchronous; BLE can immediately reopen.
+    } catch { done(); }
+  }
+  trackNativeOpen(operation) {
+    this.pendingOpens++;
+    const done = () => { this.pendingOpens--; this.releaseOwner(); };
+    let pending;
+    try { pending = operation(); } catch (error) { done(); throw error; }
+    return Promise.resolve(pending).then(value => {
+      // Serial/USB open can finish after close. Keep its owner until both the
+      // native open and its subsequent cleanup settle, without holding the UI.
+      if (!this.active) this.cleanNative();
+      done(); return value;
+    }, error => { done(); throw error; });
+  }
+  wait(operation, { cleanLate = false } = {}) {
+    this.guard();
+    const retainOpen = cleanLate && this.retainPendingOpen;
+    return waitForBrowser(retainOpen ? () => this.trackNativeOpen(operation) : operation,
+      { signal: this.controller.signal, onLateValue: cleanLate && !retainOpen ? () => this.cleanNative() : undefined });
+  }
+  finishOpening() {
+    this.guard(); clearTimeout(this.timer);
+    this.parentSignal?.removeEventListener('abort', this.parentAbort);
+  }
+  close(error = null) {
+    if (!this.active) return;
+    this.active = false; this.normalClose = error === null; this.error = error ?? disconnected(); clearTimeout(this.timer);
+    this.parentSignal?.removeEventListener('abort', this.parentAbort);
+    this.controller.abort(this.error); this.onStop?.(this, error);
+    // Native close/cancel/abort promises have no portable timeout guarantee.
+    // Start best-effort cleanup, but never make cancellation or UI close await it.
+    this.cleanNative();
+  }
+}
 
 /** Each adapter has async read(): Uint8Array|null, write(bytes), close(). One reader only. */
 export class WebSerialTransport {
@@ -12,37 +110,40 @@ export class WebSerialTransport {
     this.port = port; this.baudRate = baudRate; this.kind = 'serial'; this.opened = false;
     this.protocolProfile = Object.freeze({ wireMode: 'xor', responseChecksum: 'placeholder', maxFrameLength: 383 });
   }
-  static async request({ serial = globalThis.navigator?.serial, filters, ...options } = {}) {
-    if (!serial) throw unavailable('Web Serial');
-    const port = await serial.requestPort(filters ? { filters } : {});
-    const transport = new WebSerialTransport(port, options); await transport.open(); return transport;
+  static async request({ serial = globalThis.navigator?.serial, filters, signal, timeoutMs, ...options } = {}) {
+    if (typeof serial?.requestPort !== 'function') throw unavailable('Web Serial');
+    const port = await waitForBrowser(() => serial.requestPort(filters ? { filters } : {}), { signal });
+    const transport = new WebSerialTransport(port, options); await transport.open({ signal, timeoutMs }); return transport;
   }
-  async open() {
+  async open(options = {}) {
     if (this.opened) return this;
-    await this.port.open({ baudRate: this.baudRate, dataBits: 8, stopBits: 1, parity: 'none', flowControl: 'none', bufferSize: 4096 });
-    this.opened = true;
+    const scope = new ConnectionScope(this.port, { ...options, retainPendingOpen: true }, async record => {
+      await Promise.allSettled([record.reader?.cancel(), record.writer?.abort()]);
+      try { record.reader?.releaseLock(); } catch { /* Browser may release on removal. */ }
+      try { record.writer?.releaseLock(); } catch { /* Browser may release on removal. */ }
+      if (record.canCleanNative()) await this.port.close();
+    }, () => { if (this.scope === scope) this.opened = false; });
+    this.scope = scope;
     try {
-      await this.port.setSignals({ requestToSend: false, dataTerminalReady: false });
-      this.reader = this.port.readable.getReader(); this.writer = this.port.writable.getWriter();
+      await scope.wait(() => this.port.open({ baudRate: this.baudRate, dataBits: 8, stopBits: 1, parity: 'none', flowControl: 'none', bufferSize: 4096 }), { cleanLate: true });
+      await scope.wait(() => this.port.setSignals({ requestToSend: false, dataTerminalReady: false }));
+      scope.reader = this.port.readable.getReader(); scope.writer = this.port.writable.getWriter();
+      scope.finishOpening(); this.reader = scope.reader; this.writer = scope.writer; this.opened = true;
       return this;
-    } catch (error) { await this.close(); throw error; }
+    } catch (error) { scope.close(error); throw error; }
   }
   async read() {
-    assertOpen(this); const { value, done } = await this.reader.read();
-    return done ? null : bytes(value).slice();
+    assertOpen(this); const scope = this.scope;
+    try {
+      const { value, done } = await scope.wait(() => scope.reader.read());
+      return done ? null : bytes(value).slice();
+    } catch (error) {
+      if (scope.normalClose && error === scope.error) return null;
+      throw error;
+    }
   }
-  async write(value) { assertOpen(this); await this.writer.write(bytes(value)); }
-  async close() {
-    if (this.closing) return this.closing;
-    if (!this.opened) return; this.opened = false;
-    this.closing = (async () => {
-      await Promise.allSettled([this.reader?.cancel(), this.writer?.abort()]);
-      try { this.reader?.releaseLock(); } catch { /* Already released by browser on removal. */ }
-      try { this.writer?.releaseLock(); } catch { /* Already released by browser on removal. */ }
-      await this.port.close();
-    })();
-    return this.closing;
-  }
+  async write(value) { assertOpen(this); const scope = this.scope, data = bytes(value).slice(); await scope.wait(() => scope.writer.write(data)); }
+  async close() { this.scope?.close(); }
 }
 
 function usbResult(result, operation, expectedBytes) {
@@ -57,19 +158,25 @@ export class WebUsbTransport {
     this.device = device; this.baudRate = baudRate; this.kind = 'usb'; this.opened = false; this.claimed = [];
     this.protocolProfile = Object.freeze({ wireMode: 'xor', responseChecksum: 'placeholder', maxFrameLength: 383 });
   }
-  static async request({ usb = globalThis.navigator?.usb, ...options } = {}) {
-    if (!usb) throw unavailable('WebUSB');
-    const device = await usb.requestDevice({ filters: [{ vendorId: 0x36b7, productId: 0x0001 }] });
-    const transport = new WebUsbTransport(device, options); await transport.open(); return transport;
+  static async request({ usb = globalThis.navigator?.usb, signal, timeoutMs, ...options } = {}) {
+    if (typeof usb?.requestDevice !== 'function') throw unavailable('WebUSB');
+    const device = await waitForBrowser(() => usb.requestDevice({ filters: [{ vendorId: 0x36b7, productId: 0x0001 }] }), { signal });
+    const transport = new WebUsbTransport(device, options); await transport.open({ signal, timeoutMs }); return transport;
   }
-  async open() {
+  async open(options = {}) {
     if (this.opened) return this;
     const d = this.device;
     if (d.vendorId !== 0x36b7 || d.productId !== 0x0001)
       throw new ProtocolError('USB IDs differ from the inspected stock descriptor', 'UNKNOWN_USB_PROFILE');
-    await d.open(); this.opened = true;
+    const scope = new ConnectionScope(d, { ...options, retainPendingOpen: true }, async record => {
+      // Closing USB aborts a pending transfer; releasing its interface first can wait on IN.
+      if (record.canCleanNative()) await d.close();
+      if (this.scope === record) this.claimed = [];
+    }, () => { if (this.scope === scope) this.opened = false; });
+    this.scope = scope; this.claimed = [];
     try {
-      if (!d.configuration || d.configuration.configurationValue !== 1) await d.selectConfiguration(1);
+      await scope.wait(() => d.open(), { cleanLate: true });
+      if (!d.configuration || d.configuration.configurationValue !== 1) await scope.wait(() => d.selectConfiguration(1));
       const comm = d.configuration.interfaces.find(i => i.interfaceNumber === 0);
       const data = d.configuration.interfaces.find(i => i.interfaceNumber === 1);
       const ca = comm?.alternates.find(a => a.interfaceClass === 2 && a.interfaceSubclass === 2);
@@ -78,35 +185,28 @@ export class WebUsbTransport {
         a.endpoints.some(e => e.type === 'bulk' && e.direction === 'out' && e.endpointNumber === 2));
       if (!ca || !da) throw new ProtocolError('USB interface/endpoint profile differs from stock', 'UNKNOWN_USB_PROFILE');
       for (const [iface, alt] of [[comm, ca], [data, da]]) {
-        await d.claimInterface(iface.interfaceNumber); this.claimed.push(iface.interfaceNumber);
-        await d.selectAlternateInterface(iface.interfaceNumber, alt.alternateSetting);
+        await scope.wait(() => d.claimInterface(iface.interfaceNumber)); this.claimed.push(iface.interfaceNumber);
+        await scope.wait(() => d.selectAlternateInterface(iface.interfaceNumber, alt.alternateSetting));
       }
       const line = new Uint8Array(7); new DataView(line.buffer).setUint32(0, this.baudRate, true); line[6] = 8;
-      usbResult(await d.controlTransferOut({ requestType: 'class', recipient: 'interface', request: 0x20, value: 0, index: 0 }, line), 'SET_LINE_CODING', 7);
+      usbResult(await scope.wait(() => d.controlTransferOut({ requestType: 'class', recipient: 'interface', request: 0x20, value: 0, index: 0 }, line)), 'SET_LINE_CODING', 7);
       // DTR/RTS are false, matching CPS SerialPort defaults; not a modem-reset pulse.
-      usbResult(await d.controlTransferOut({ requestType: 'class', recipient: 'interface', request: 0x22, value: 0, index: 0 }), 'SET_CONTROL_LINE_STATE');
+      usbResult(await scope.wait(() => d.controlTransferOut({ requestType: 'class', recipient: 'interface', request: 0x22, value: 0, index: 0 })), 'SET_CONTROL_LINE_STATE');
+      scope.finishOpening(); this.opened = true;
       return this;
-    } catch (error) { await this.close().catch(() => {}); throw error; }
+    } catch (error) { scope.close(error); throw error; }
   }
   async read() {
     assertOpen(this);
-    const result = usbResult(await this.device.transferIn(1, 64), 'IN');
+    const result = usbResult(await this.scope.wait(() => this.device.transferIn(1, 64)), 'IN');
     return result.data ? bytes(result.data).slice() : new Uint8Array();
   }
   async write(value) {
     assertOpen(this); const data = bytes(value);
     // Browser/device bulk transport performs 64-byte USB packetization.
-    usbResult(await this.device.transferOut(2, data), 'OUT', data.length);
+    usbResult(await this.scope.wait(() => this.device.transferOut(2, data)), 'OUT', data.length);
   }
-  async close() {
-    if (this.closing) return this.closing;
-    if (!this.opened) return; this.opened = false;
-    this.closing = (async () => {
-      // USBDevice.close aborts in-flight transfers; releaseInterface can otherwise wait on IN.
-      await this.device.close(); this.claimed = [];
-    })();
-    return this.closing;
-  }
+  async close() { this.scope?.close(); }
 }
 
 /** Bounded notification queue: overflow fails instead of silently losing framing bytes. */
@@ -198,19 +298,22 @@ const GATT_PROPERTIES = Object.freeze(['broadcast', 'read', 'writeWithoutRespons
 
 /** Inspect exactly the user-supplied service; never probe candidate UUIDs or send K8 commands. */
 export async function discoverBleCharacteristics({ serviceUuid, bluetooth = globalThis.navigator?.bluetooth,
-  device: grantedDevice } = {}) {
+  device: grantedDevice, signal, timeoutMs } = {}) {
   serviceUuid = bleUuid(serviceUuid, 'serviceUuid');
-  if (!grantedDevice && !bluetooth) throw unavailable('Web Bluetooth');
+  if (!grantedDevice && typeof bluetooth?.requestDevice !== 'function') throw unavailable('Web Bluetooth');
   // A peripheral need not advertise every service. The chooser is still explicit,
   // and optionalServices grants access only to this one supplied service.
-  const device = grantedDevice ?? await bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [serviceUuid] });
+  const device = grantedDevice ?? await waitForBrowser(() => bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [serviceUuid] }), { signal });
   if (!device?.gatt) throw new ProtocolError('Selected Bluetooth device has no GATT server', 'BLE_GATT_UNAVAILABLE');
   if (device.gatt.connected)
     throw new ProtocolError('Disconnect the active Bluetooth session before inspecting its service', 'BLE_DISCOVERY_BUSY');
+  const scope = new ConnectionScope(device, { signal, timeoutMs, busyCode: 'BLE_CONNECTION_BUSY' }, record => {
+    if (record.canCleanNative()) device.gatt.disconnect();
+  });
   try {
-    const server = await device.gatt.connect();
-    const service = await server.getPrimaryService(serviceUuid);
-    const characteristics = await service.getCharacteristics();
+    const server = await scope.wait(() => device.gatt.connect(), { cleanLate: true });
+    const service = await scope.wait(() => server.getPrimaryService(serviceUuid));
+    const characteristics = await scope.wait(() => service.getCharacteristics());
     return { device, serviceUuid, characteristics: characteristics.map(characteristic => ({
       uuid: bleUuid(characteristic.uuid, 'characteristic UUID'),
       properties: Object.fromEntries(GATT_PROPERTIES.map(key => [key, characteristic.properties?.[key] === true])),
@@ -218,7 +321,7 @@ export async function discoverBleCharacteristics({ serviceUuid, bluetooth = glob
   } finally {
     // No notification subscription, characteristic read, HELLO, or data write is
     // performed here. Reconnection must acquire fresh service/characteristic objects.
-    if (device.gatt.connected) device.gatt.disconnect();
+    scope.close();
   }
 }
 
@@ -239,33 +342,52 @@ export class WebBluetoothTransport {
       lengthConvention: this.profile.lengthConvention, maxFrameLength: 199 });
     this.queue = new ByteQueue(); this.writeSequence = Promise.resolve(); this.connectionGeneration = 0;
   }
-  static async request({ bluetooth = globalThis.navigator?.bluetooth, device: grantedDevice, ...input } = {}) {
-    const profile = normalizeBleProfile(input); if (!grantedDevice && !bluetooth) throw unavailable('Web Bluetooth');
+  static async request({ bluetooth = globalThis.navigator?.bluetooth, device: grantedDevice, signal, timeoutMs, ...input } = {}) {
+    const profile = normalizeBleProfile(input); if (!grantedDevice && typeof bluetooth?.requestDevice !== 'function') throw unavailable('Web Bluetooth');
     // The official K8 App scans without service filters. A GATT service need
     // not appear in advertisements; grant only this explicit service, then
     // check its exact characteristics instead of guessing other services.
-    const device = grantedDevice ?? await bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [profile.serviceUuid] });
-    const transport = new WebBluetoothTransport(device, profile); await transport.open(); return transport;
+    const device = grantedDevice ?? await waitForBrowser(() => bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [profile.serviceUuid] }), { signal });
+    const transport = new WebBluetoothTransport(device, profile); await transport.open({ signal, timeoutMs }); return transport;
   }
-  async open() {
+  async open({ signal, timeoutMs } = {}) {
     if (this.opened) return this;
     if (!this.device?.gatt) throw new ProtocolError('Selected Bluetooth device has no GATT server', 'BLE_GATT_UNAVAILABLE');
-    if (this.queue.closed) this.queue = new ByteQueue();
-    this.connectionGeneration++;
-    this.disconnected = () => { this.connectionGeneration++; this.opened = false; this.queue.close(disconnected()); };
-    this.device.addEventListener('gattserverdisconnected', this.disconnected);
+    if (this.device.gatt.connected)
+      throw new ProtocolError('Disconnect the active GATT connection before opening another session', 'BLE_CONNECTION_BUSY');
+    const generation = this.connectionGeneration + 1, queue = new ByteQueue();
+    const scope = new ConnectionScope(this.device, { signal, timeoutMs, busyCode: 'BLE_CONNECTION_BUSY' }, record => {
+      record.rx?.removeEventListener('characteristicvaluechanged', record.notify);
+      this.device.removeEventListener('gattserverdisconnected', record.disconnected);
+      if (record.canCleanNative()) this.device.gatt.disconnect();
+    }, (record, error) => {
+      queue.close(error);
+      if (this.scope === record) { this.connectionGeneration++; this.opened = false; }
+    });
+    this.scope = scope; this.connectionGeneration = generation; this.queue = queue;
+    // A stalled promise from an old browser connection must not hold the new queue.
+    this.writeSequence = Promise.resolve();
+    scope.disconnected = () => {
+      // A browser may deliver an older queued disconnect event after reconnect.
+      if (!this.device.gatt.connected) scope.close(disconnected());
+    };
+    this.device.addEventListener('gattserverdisconnected', scope.disconnected);
     try {
-      this.server = await this.device.gatt.connect();
-      const service = await this.server.getPrimaryService(this.profile.serviceUuid);
-      this.tx = await service.getCharacteristic(this.profile.writeUuid);
-      this.rx = this.profile.writeUuid === this.profile.notifyUuid ? this.tx : await service.getCharacteristic(this.profile.notifyUuid);
-      checkBleCharacteristics(this.tx, this.rx, this.profile);
-      this.notify = event => this.queue.push(event.target.value);
-      this.rx.addEventListener('characteristicvaluechanged', this.notify);
-      await this.rx.startNotifications();
-      if (!this.device.gatt.connected || this.queue.closed) throw disconnected();
+      const server = await scope.wait(() => this.device.gatt.connect(), { cleanLate: true });
+      const service = await scope.wait(() => server.getPrimaryService(this.profile.serviceUuid));
+      scope.tx = await scope.wait(() => service.getCharacteristic(this.profile.writeUuid));
+      scope.rx = this.profile.writeUuid === this.profile.notifyUuid ? scope.tx
+        : await scope.wait(() => service.getCharacteristic(this.profile.notifyUuid));
+      checkBleCharacteristics(scope.tx, scope.rx, this.profile);
+      scope.notify = event => {
+        if (scope.active && this.scope === scope && generation === this.connectionGeneration) queue.push(event.target.value);
+      };
+      scope.rx.addEventListener('characteristicvaluechanged', scope.notify);
+      await scope.wait(() => scope.rx.startNotifications());
+      if (!this.device.gatt.connected || queue.closed) throw disconnected();
+      scope.finishOpening(); this.server = server; this.tx = scope.tx; this.rx = scope.rx;
       this.opened = true; return this;
-    } catch (error) { await this.close(); throw error; }
+    } catch (error) { scope.close(error); throw error; }
   }
   async read() { return this.queue.read(); }
   async write(value) {
@@ -274,14 +396,15 @@ export class WebBluetoothTransport {
       throw new ProtocolError('BLE characteristic values cannot exceed 512 bytes', 'FRAME_TOO_LONG');
     // Replies can arrive before the platform write promise completes. Preserve
     // frame ordering and the APK's post-frame pacing across that race.
-    const generation = this.connectionGeneration;
-    const operation = this.writeSequence.then(() => this._write(data, generation));
+    const generation = this.connectionGeneration, scope = this.scope;
+    const operation = this.writeSequence.then(() => this._write(data, generation, scope));
     this.writeSequence = operation.catch(() => {}); return operation;
   }
-  async _write(data, generation) {
+  async _write(data, generation, scope) {
     const checkConnection = () => {
       assertOpen(this);
-      if (generation !== this.connectionGeneration) throw disconnected();
+      if (generation !== this.connectionGeneration || this.scope !== scope) throw disconnected();
+      scope.guard();
     };
     checkConnection(); if (!data.length) return;
     const { mtuPayload, writeMode, writeStrategy, interWriteDelayMs } = this.profile;
@@ -289,27 +412,23 @@ export class WebBluetoothTransport {
       if (writeStrategy === 'whole-frame') {
         // Web Bluetooth has no requestMtu/allowLongWrite control. Hand the whole
         // value to the browser; do not retry failed long writes as byte chunks.
-        await this.tx.writeValueWithResponse(data);
+        await scope.wait(() => scope.tx.writeValueWithResponse(data));
       } else {
         for (let i = 0; i < data.length; i += mtuPayload) {
           checkConnection(); const chunk = data.slice(i, i + mtuPayload);
-          if (writeMode === 'withResponse') await this.tx.writeValueWithResponse(chunk);
-          else await this.tx.writeValueWithoutResponse(chunk);
+          if (writeMode === 'withResponse') await scope.wait(() => scope.tx.writeValueWithResponse(chunk));
+          else await scope.wait(() => scope.tx.writeValueWithoutResponse(chunk));
         }
       }
-      if (interWriteDelayMs) await new Promise(resolve => setTimeout(resolve, interWriteDelayMs));
+      checkConnection();
+      if (interWriteDelayMs) await scope.wait(() => new Promise(resolve => setTimeout(resolve, interWriteDelayMs)));
+      checkConnection();
     } catch (error) {
       // A failed value write may have had a partial effect. Do not continue a
       // queued stream after it, or silently change framing/packet boundaries.
-      if (generation === this.connectionGeneration) await this.close();
+      if (this.scope === scope) scope.close(error);
       throw error;
     }
   }
-  async close() {
-    this.connectionGeneration++; this.opened = false; this.queue.close();
-    this.rx?.removeEventListener('characteristicvaluechanged', this.notify);
-    this.device.removeEventListener('gattserverdisconnected', this.disconnected);
-    // Disconnect first to cancel in-flight GATT work; subscriptions end with the connection.
-    if (this.device.gatt?.connected) this.device.gatt.disconnect();
-  }
+  async close() { this.scope?.close(); }
 }
