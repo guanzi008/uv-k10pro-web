@@ -99,7 +99,7 @@ body { height: 100dvh; overflow: hidden; }
 .workspace-mode { padding: 1px 6px; border-radius: 3px; font-size: 10px; white-space: nowrap; }
 .task-progress { flex-shrink: 0; padding: 4px 12px 0; }
 .task-progress progress { margin-top: 3px; }
-#main-content { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; padding: 8px 12px 0; overflow: hidden; }
+#main-content { display: flex; flex-direction: column; flex: 1; width: 100%; max-width: none; min-height: 0; min-width: 0; padding: 8px 12px 0; overflow: hidden; }
 .page-heading { flex-shrink: 0; align-items: center; gap: 10px; margin: 2px 0 12px; }
 .page-heading h1 { font-size: 18px; letter-spacing: 0; line-height: 1.5; }
 .page-heading p { font-size: 12px; line-height: 1.65; margin-top: 3px; }
@@ -126,7 +126,7 @@ body:is([data-view=channels],[data-view=vfo],[data-view=si4732],[data-view=bk108
 body:is([data-view=channels],[data-view=vfo],[data-view=si4732],[data-view=bk1080],[data-view=contacts],[data-view=messages]) .page-heading > div:first-child { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 body:is([data-view=channels],[data-view=vfo],[data-view=si4732],[data-view=bk1080],[data-view=contacts],[data-view=messages]) #view-host { display: flex; flex-direction: column; overflow: hidden; padding-bottom: 0; }
 body:is([data-view=channels],[data-view=vfo],[data-view=si4732],[data-view=bk1080],[data-view=contacts],[data-view=messages]) .demo-banner { display: none; }
-.grid-panel { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: hidden; }
+.grid-panel { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
 .grid-toolbar { flex: 0 0 auto; position: relative; z-index: 9; background: #fff; }
 .grid-search-row, .grid-action-row { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; min-height: 40px; padding: 5px 8px; border-bottom: 1px solid #e6eaf0; }
 .grid-search-row { justify-content: space-between; }

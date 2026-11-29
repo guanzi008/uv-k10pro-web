@@ -80,6 +80,19 @@ summary cards occupied 79.59 pixels, and an ordinary row was 56 pixels tall.
 Opening the first name editor expanded that row to 143.28 pixels. These are
 observations of that old page, not inferred CSS dimensions.
 
+The deployed `0.6.0` browser review at the same viewport measured the channel
+header at y = 205 and a 28-pixel workspace status line. Both the ordinary row
+and its name/frequency editing states measured 38 pixels; the name column
+remained 136 pixels wide. One click from a changed name to RX committed the
+name and opened RX. An invalid 1 Hz RX value stayed in the original editor with
+a red border and a shared error, without a toast; a corrected 10 Hz value
+followed by Tab opened TX while retaining its previous value. Two undo actions
+restored the synthetic workspace to zero changed bytes.
+
+That review also exposed an outer-content width inherited from the former
+auto-margin layout. The content frame now explicitly uses its parent's width,
+and the grid permits shrinking; the wide table has its own horizontal scroll.
+
 Automatic commits update only the local workspace. Full device writing still
 requires its existing preview, session checks, recovery snapshot and readback.
 
