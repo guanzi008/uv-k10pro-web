@@ -15,10 +15,10 @@ npm run check
 npm run build
 ```
 
-Result before publication: **289 tests passed, 0 failed, 0 cancelled, 0 skipped**.
-Syntax, local-import and distribution checks passed for 108 source files; the static
+Result before publication: **290 tests passed, 0 failed, 0 cancelled, 0 skipped**.
+Syntax, local-import and distribution checks passed for 109 source files; the static
 build and `git diff --check` also passed. The previous `0.3.0` baseline passed
-215 tests (`0.2.0`: 179). This release adds 74 font/resource, protocol-preflight,
+215 tests (`0.2.0`: 179). This release adds 75 font/resource, protocol-preflight,
 storage-migration, UI and real-controller regression cases, including sparse
 restoration and interrupted-write recovery. All browser/device peers in these
 automated tests are synthetic.
@@ -51,6 +51,7 @@ CI repeats the commands above on the submitted commit; its result is available f
 | Font write/recovery | Full-sector tail preservation, preflight baseline checks, immediate per-sector freshness checks, durable recovery before first WRITE, sparse restore with unchanged gaps and a cancelled first block restored through a newly imported recovery file and fresh framed session |
 | IndexedDB migration | Upgrade from v1 while retaining configuration snapshots, independent five/three-record retention, transaction completion before writes, blocked upgrades and missing storage |
 | Font UI/application | Standalone operation without a channel workspace, import/backup/preview/write/export controls, exact-preview confirmation, disconnect/reconnect invalidation, actual app with synthetic memory plus IndexedDB, persistent-store failure causing zero WRITE and offline recovery export |
+| Deployment resource consistency | Nested module changes invalidate the complete module graph and stylesheet URL together; unchanged content keeps stable URLs, relative imports resolve and former flat URLs remain available |
 
 The DOM regression exposed and fixed a real bug where `selected="false"` still
 selected an option. The test now checks that editing a channel name preserves
