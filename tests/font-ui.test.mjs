@@ -56,6 +56,7 @@ test('font tools are available without a channel workspace and keep local import
     assert.match(required('#view-host').textContent,/BLE 大范围读取可能耗时较长/);
     assert.match(required('#view-host').textContent,/\.k10font 备份包包含地址范围与 SHA-256/);
     assert.equal(document.querySelector('.font-ranges'),null,'Do not invent an address or length when the controller has none');
+    assert.doesNotMatch(required('#view-host').textContent,/\b(?:null|undefined)\b/,'Optional ranges must not render raw placeholder text');
     ui.render({workspace:{mode:'demo',id:'demo',bytes:100}});
     assert.equal(document.querySelector('.demo-banner'),null,'A channel demonstration must not imply a demonstration font image');
     ui.navigate('channels');
@@ -69,6 +70,7 @@ test('font file selection passes only a local File and immediately revokes an ex
   const calls=[],{env,ui,cleanup}=setup((type,payload)=>calls.push({type,payload}));
   try{
     ui.render(readyModel({preview:plan()}));
+    assert.doesNotMatch(required('#view-host').textContent,/\b(?:null|undefined)\b/,'Authorized controls must not render an absent connection hint');
     assert.equal(required('[aria-label="选择字库文件"]').accept,'.zk,.ZK,.k10font');
     click(required('#font-write-confirm'));
     const staleWrite=namedButton('确认写入字库');assert.equal(staleWrite.disabled,false);

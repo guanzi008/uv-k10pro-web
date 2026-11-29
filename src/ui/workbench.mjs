@@ -667,7 +667,7 @@ export function mountWorkbench({onAction} = {}) {
   }
 
   function fontRanges(ranges,title='已确认的字库范围') {
-    if(!Array.isArray(ranges)||!ranges.length)return null;
+    if(!Array.isArray(ranges)||!ranges.length)return document.createDocumentFragment();
     return element('details',{class:'font-ranges'},element('summary',{},title),element('ul',{},...ranges.map(range=>element('li',{},
       element('strong',{},range.label||'字库区域'),element('code',{},address(range.address)),element('span',{},formatByteCount(range.length))))));
   }
@@ -706,8 +706,8 @@ export function mountWorkbench({onAction} = {}) {
       button('备份完整资源区',()=>read('full'),{tone:'primary',iconName:'download',disabled:blocked||!canRead}),
       button('备份待写文件范围',()=>read('file'),{iconName:'download',disabled:blocked||!canRead||image?.valid!==true}),
       button('导出字库备份',()=>{if(!state.busy&&!state.fontWritePending&&model.font.backup)return invoke('export-font-backup');},{iconName:'file',disabled:blocked||!backup})),
-      element('p',{class:'field-help'},'待写文件范围按完整扇区备份，通常更快。导出 .k10font 备份包包含地址范围与 SHA-256，可在第 2 步重新导入。'),
-      !canRead?element('p',{class:'field-help'},font.reason||'连接并完成正常认证后可读取设备字库。'):null);
+      element('p',{class:'field-help'},'待写文件范围按完整扇区备份，通常更快。导出 .k10font 备份包包含地址范围与 SHA-256，可在第 2 步重新导入。'));
+    if(!canRead)readPanel.append(element('p',{class:'field-help'},font.reason||'连接并完成正常认证后可读取设备字库。'));
 
     const imagePanel=element('section',{class:'panel font-panel','aria-labelledby':'font-image-title'});
     const imageHeading=step('02','导入待写字库','选择官方 .ZK 字库或字库备份包，先检查格式、长度和内容。');
