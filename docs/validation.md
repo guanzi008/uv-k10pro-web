@@ -1,6 +1,6 @@
 # Validation record · 2026-11-29
 
-This record describes evidence for the `0.4.0` Web workbench. It does
+This record describes evidence for the `0.5.0` Web workbench. It does
 not claim that a physical UV-K10 Pro has been connected or that the complete
 official firmware boots in a board emulator.
 
@@ -15,13 +15,14 @@ npm run check
 npm run build
 ```
 
-Result before publication: **290 tests passed, 0 failed, 0 cancelled, 0 skipped**.
-Syntax, local-import and distribution checks passed for 109 source files; the static
-build and `git diff --check` also passed. The previous `0.3.0` baseline passed
-215 tests (`0.2.0`: 179). This release adds 75 font/resource, protocol-preflight,
-storage-migration, UI and real-controller regression cases, including sparse
-restoration and interrupted-write recovery. All browser/device peers in these
-automated tests are synthetic.
+Result before publication: **329 tests passed, 0 failed, 0 cancelled, 0 skipped**.
+Syntax, local-import and distribution checks passed for 114 source and distribution
+files; the static build and `git diff --check` also passed. The previous `0.4.0`
+baseline passed 290 tests (`0.3.0`: 215; `0.2.0`: 179). This release adds 23 local
+record-editing cases, 13 inline-UI cases, and 3 real-application integration cases.
+The existing 75 font/resource, protocol-preflight, storage and application
+regressions remain included. All browser/device peers in these automated tests
+are synthetic.
 CI repeats the commands above on the submitted commit; its result is available from the
 [repository Actions page](https://github.com/guanzi008/uv-k10pro-web/actions).
 
@@ -52,6 +53,9 @@ CI repeats the commands above on the submitted commit; its result is available f
 | IndexedDB migration | Upgrade from v1 while retaining configuration snapshots, independent five/three-record retention, transaction completion before writes, blocked upgrades and missing storage |
 | Font UI/application | Standalone operation without a channel workspace, import/backup/preview/write/export controls, exact-preview confirmation, disconnect/reconnect invalidation, actual app with synthetic memory plus IndexedDB, persistent-store failure causing zero WRITE and offline recovery export |
 | Deployment resource consistency | Nested module changes invalidate the complete module graph and stylesheet URL together; unchanged content keeps stable URLs, relative imports resolve and former flat URLs remain available |
+| Single-cell codecs | Strict target and field validation, loaded coverage, unknown/no-op byte preservation, exact RX/TX pairing and band attributes, invalid offset/clamping guards, shared VFO attributes and FM bytes, DCS octal, signed BFO and numeric contacts |
+| Inline editing UI | Enter/Escape and explicit buttons, native cancel-button keyboard behavior, Tab/Shift+Tab across pages and reordered rows, log/focus preservation, recoverable hidden drafts, stale/late-result rejection, all-filtered selection and revision-bound write previews |
+| Inline real application | Exported project bytes after a single name edit, invalid then corrected 10 Hz RX input, atomic undo, DCS inversion, reverse labeling, VFO A/B identity, shared FM edits, SW BFO, contact-table separation and zero-frequency VFO refusal in the full editor |
 
 The DOM regression exposed and fixed a real bug where `selected="false"` still
 selected an option. The test now checks that editing a channel name preserves

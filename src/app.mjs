@@ -18,6 +18,7 @@ import { FONT_RESOURCE_RANGE, FONT_FILE_ACCEPT, MAX_FONT_FILE_BYTES, fontAccess,
   importFontFile, fontReadLength, readFontSnapshot, isCurrentFontSnapshot, invalidateFontSnapshot,
   serializeFontSnapshot, createFontWritePlan, executeFontWrite } from './core/font-resource.mjs';
 import { copyChannels, pasteChannels, moveChannels, sortChannels, batchPatchChannels, generateChannels } from './core/channel-tools.mjs';
+import { describeRecordCells, patchRecordCell } from './core/record-editing.mjs';
 import { importCpsDat, exportCpsDat, inspectCpsDatExport } from './core/cps-project.mjs';
 import { prepareAprsMessage } from './core/aprs-frame.mjs';
 import { createDemoWorkspace } from './demo.mjs';
@@ -41,7 +42,7 @@ const enumLabels = { ...CHANNEL_ENUMS, step_index: STEP_HZ.map(x => `${x} Hz`),
   ptt_id: ['关闭', '开始', '结束', '开始和结束'] };
 enumLabels.scan_list = Object.fromEntries([...Array.from({ length: 32 }, (_, i) => [i, `扫描列表 ${i + 1}`]), [32, '扫描全部信道'], [255, '无']]);
 const features = [
-  { name: '普通信道 / 双 VFO', supported: true, detail: '999 × 64 B；7 组 A/B，独立属性保留' },
+  { name: '普通信道 / 双 VFO', supported: true, detail: '999 × 64 B；7 组 A/B，同组共享频段属性' },
   { name: 'Si4732 / BK1080', supported: true, detail: 'FM 共用 32 存台；Si4732 另有 LW 32 / MW 32 / SW 128，均另含 VFO' },
   { name: 'APRS / 信令 / 联系人', supported: true, detail: '按 K8 与 CPS 结构逐字段编辑，未知值保留' },
   { name: '实机验证', supported: false, detail: '尚无本机实测；协议通过合成端到端测试和静态证据核对' },
@@ -73,6 +74,10 @@ function choice(key, label, value, options, extra = {}) {
 }
 function field(key, label, value, extra = {}) { return { key, label, type: 'text', value, ...extra }; }
 function dirty(address, length) { return state.workspace?.rangeDirty(address, length) ?? false; }
+function editableRow(ws, target, row) {
+  const editFields = describeRecordCells(ws, target);
+  return { ...row, ...Object.fromEntries(editFields.map(f => [f.key, f.display])), editTarget: target, editFields };
+}
 
 function connectionModel() {
   const identity = state.session?.identity;
@@ -199,12 +204,12 @@ function watchSession(session) {
 
 function render() {
   const ws = state.workspace;
-  const model = { workspace: ws ? { id: ws.id, name: ws.name, mode: ws.mode, bytes: ws.loadedBytes,
+  const model = { workspace: ws ? { id: ws.id, revision: ws.revision, name: ws.name, mode: ws.mode, bytes: ws.loadedBytes,
       dirtyBytes: ws.dirtyBytes(), modifiedCount: ws.differences().length, complete: ws.complete,
       canUndo: ws.undoStack.length > 0 && !ws.uncertain, canRedo: ws.redoStack.length > 0 && !ws.uncertain,
       clipboardCount: state.clipboard?.records.length ?? 0,
       description: ws.mode === 'demo' ? '合成离线示例；不能作为工厂镜像或直接写入设备。' : ws.complete ? '完整 4 MiB 覆盖；未授予额外设备权限。' : '仅明确覆盖已读区；未读地址不会用空白数据冒充。' }
-    : { id: 'empty', name: '尚未载入', mode: 'empty', bytes: 0, dirtyBytes: 0, modifiedCount: 0, complete: false },
+    : { id: 'empty', revision: 0, name: '尚未载入', mode: 'empty', bytes: 0, dirtyBytes: 0, modifiedCount: 0, complete: false },
     connection: connectionModel(), live: liveModel(), font: fontModel(), channels: [], vfos: [], contacts: [], messages: [],
     radio: { si4732: [], bk1080: [] }, settingsGroups: [], scans: [], changes: [], logs: state.logs.slice(),
     capabilities: { ...inspectBrowserCapabilities(),
@@ -214,26 +219,26 @@ function render() {
     for (let index = 0; index < 999; index++) {
       if (!ws.has(index * 64, 64) || !ws.has(0x11000 + index, 1)) continue;
       const c = readChannel(ws.data, index);
-      model.channels.push({ index, number: index + 1, name: c.name,
+      model.channels.push(editableRow(ws, { kind: 'channel', index }, { index, number: index + 1, name: c.name,
         rxMHz: c.deleted ? '' : mhz(c.rx_frequency_hz), txMHz: c.deleted ? '' : mhz(c.derived_tx_frequency_hz_before_reverse),
         mode: c.modulation_name, power: c.power_name, bandwidth: c.bandwidth_name,
         active: !c.deleted, scanList: c.scan_list < 32 ? String(c.scan_list + 1) : c.scan_list === 32 ? '全部' : '—',
-        modified: dirty(index * 64, 64) || dirty(0x11000 + index, 1) });
+        modified: dirty(index * 64, 64) || dirty(0x11000 + index, 1) }));
     }
     for (let band = 0; band < 7; band++) for (let side = 0; side < 2; side++) {
       if (!ws.has(vfoOffset(band, side), 64) || !ws.has(0x11000 + 999 + band, 1)) continue;
       const c = readVfo(ws.data, band, side);
-      model.vfos.push({ index: band * 2 + side, band: band + 1, side: side ? 'B' : 'A', name: c.name,
+      model.vfos.push(editableRow(ws, { kind: 'vfo', index: band * 2 + side }, { index: band * 2 + side, band: band + 1, side: side ? 'B' : 'A', name: c.name,
         rxMHz: mhz(c.rx_frequency_hz), txMHz: mhz(c.derived_tx_frequency_hz_before_reverse), mode: c.modulation_name,
-        power: c.power_name, bandwidth: c.bandwidth_name, active: true, modified: dirty(vfoOffset(band, side), 64) });
+        power: c.power_name, bandwidth: c.bandwidth_name, active: true, modified: dirty(vfoOffset(band, side), 64) }));
     }
     for (const chip of Object.keys(RADIO_CHIPS)) for (const band of RADIO_CHIPS[chip].bands) {
       const b = RADIO_BANKS[band]; if (!ws.has(b.offset, b.length)) continue;
       for (const s of decodeRadioBank(ws.data, chip, band).stations)
-        model.radio[chip].push({ index: s.index, number: s.index === 0 ? 'VFO' : s.index, band: band.toUpperCase(),
+        model.radio[chip].push(editableRow(ws, { kind: 'radio', chip, band, index: s.index }, { index: s.index, number: s.index === 0 ? 'VFO' : s.index, band: band.toUpperCase(),
           name: s.index === 0 ? 'VFO' : `存台 ${s.index}`, frequency: s.empty ? '' : `${mhz(s.frequency_hz)} MHz`,
           mode: s.mode, bfo: band === 'fm' ? '—' : `${s.bfo_hz} Hz`, active: !s.empty,
-          modified: dirty(b.offset + 8 + s.index * 8, 8), rangeWarning: !s.empty && !s.in_cps_range });
+          modified: dirty(b.offset + 8 + s.index * 8, 8), rangeWarning: !s.empty && !s.in_cps_range }));
     }
     for (const [id, title] of Object.entries(SETTINGS_GROUPS)) {
       const definitions = SETTINGS_FIELDS.filter(f => f.group === id && ws.has(f.offset, f.length));
@@ -293,8 +298,8 @@ function render() {
       const address = (kind === 'dtmf' ? 0x1a000 : 0x1a800) + index * 24;
       if (!ws.has(address, 24)) continue;
       const c = readContact(ws.data, kind, index);
-      model.contacts.push({ index, number: index + 1, type: kind === 'dtmf' ? 'DTMF' : '5TONE', contactKind: kind,
-        name: c.name, code: c.code, active: Boolean(c.name || c.code), modified: dirty(address, 24) });
+      model.contacts.push(editableRow(ws, { kind: 'contact', contactKind: kind, index }, { index, number: index + 1, type: kind === 'dtmf' ? 'DTMF' : '5TONE', contactKind: kind,
+        name: c.name, code: c.code, active: Boolean(c.name || c.code), modified: dirty(address, 24) }));
     }
     for (let index = 0; index < 64; index++) {
       if (!ws.has(0x2e000 + index * 256, 256)) continue;
@@ -352,28 +357,34 @@ function openChannel(index, { vfo = false, isNew = false } = {}) {
   ws.require(address, 64); ws.require(0x11000 + (vfo ? 999 + band : index), 1);
   const c = vfo ? readVfo(ws.data, band, side) : readChannel(ws.data, index);
   const record = { index, band, side, isNew, title: vfo ? `VFO ${band + 1}${side ? 'B' : 'A'}` : `信道 ${index + 1}` };
-  const fields = [field('name', '名称（最多 10 个 GB2312 字节）', isNew ? '' : c.name, { maxLength: 10 }),
+  const fields = [field('name', '名称（最多 10 个 GB2312 字节）', isNew ? '' : c.name, { maxLength: 10, section: '常用设置' }),
     field('rxMHz', '接收频率 / MHz', isNew ? '' : mhz(c.rx_frequency_hz), { required: true, inputMode: 'decimal', help: '精度 10 Hz；固件当前解析边界为 25–580 MHz。' }),
     field('txMHz', '发射频率 / MHz（倒频前）', isNew ? '' : mhz(c.derived_tx_frequency_hz_before_reverse), { required: true, help: '由接收频率、频差方向及频差存储；倒频另设。' })];
   if (!vfo) fields.push({ key: 'active', label: '启用此信道', type: 'checkbox', value: isNew ? true : !c.deleted });
-  fields.push(choice('attribute', vfo ? '共享 VFO 属性原始值（A/B 同频段共用）' : '频段属性', !vfo && hasBandPlan(ws) ? 'auto' : isNew ? '' : c.attribute,
+  const attributeField = choice('attribute', vfo ? '共享 VFO 属性原始值（A/B 同频段共用）' : '频段属性', !vfo && hasBandPlan(ws) ? 'auto' : isNew ? '' : c.attribute,
     [...(!vfo && hasBandPlan(ws) ? [{ value: 'auto', label: '根据当前已读设备频段自动分配（保留高位）' }] : []),
       { value: '', label: '请选择已确认的设备频段索引' }, ...Array.from({ length: 7 }, (_, value) => ({ value, label: `频段索引 ${value}` })),
       ...(isNew ? [] : [{ value: c.attribute, label: `保持当前 0x${c.attribute.toString(16).padStart(2, '0')}` }])],
-    { help: `设备频段可能自定义；不会按其他型号的频段表猜属性。现有属性 0x${c.attribute.toString(16).padStart(2, '0')}，固件使用低四位判频段；当前 CPS 另按原始值 <7 筛选。` }));
-  for (const [key, spec] of Object.entries(CHANNEL_FIELDS)) {
-    if (key === 'offset_direction') continue; // Derived from the explicit RX/TX edit.
-    const value = isNew ? (key === 'squelch' ? 3 : key === 'step_index' ? 9 : 0) : c[key];
-    fields.push(choice(key, labels[key], value, spec.allowed.map(n => ({ value: n, label: enumLabels[key]?.[n] ?? String(n) }))));
+    { section: '高级设置', help: `设备频段可能自定义；不会按其他型号的频段表猜属性。现有属性 0x${c.attribute.toString(16).padStart(2, '0')}，固件使用低四位判频段；当前 CPS 另按原始值 <7 筛选。` });
+  function addFields(keys, section) {
+    for (const key of keys) {
+      const value = isNew ? (key === 'squelch' ? 3 : key === 'step_index' ? 9 : 0) : c[key];
+      fields.push(choice(key, labels[key], value, CHANNEL_FIELDS[key].allowed.map(n => ({ value: n, label: enumLabels[key]?.[n] ?? String(n) })), { section }));
+    }
   }
+  addFields(['modulation', 'power', 'bandwidth', 'step_index', 'squelch', 'reverse', 'busy_lockout'], '常用设置');
   for (const side of ['rx', 'tx']) {
     const tone = isNew ? { kind: 0, value: 0 } : c[`${side}_tone`];
-    fields.push(choice(`${side}_tone_kind`, `${side.toUpperCase()} 亚音类型`, tone.kind, CHANNEL_ENUMS.tone));
+    fields.push(choice(`${side}_tone_kind`, `${side.toUpperCase()} 亚音类型`, tone.kind, CHANNEL_ENUMS.tone, { section: '亚音与信令' }));
     fields.push(field(`${side}_tone_value`, `${side.toUpperCase()} 亚音值`, tone.kind === 1 ? `${Math.floor(tone.value / 10)}.${tone.value % 10}` : (tone.kind === 2 || tone.kind === 3) ? tone.value.toString(8).padStart(3, '0') : String(tone.value),
       { help: 'CTCSS 填 Hz（如 88.5）；DCS 填八进制（如 023）；U23/U24 填十进制原始值。' }));
   }
+  addFields(['signaling_system', 'signaling_decode', 'ptt_id', 'scrambler'], '亚音与信令');
+  addFields(['scan_list'], '扫描设置');
   fields.push(field('scanStartMHz', '频率扫描起点 / MHz', isNew ? '0.000000' : mhz(c.scan_start_hz)),
     field('scanEndMHz', '频率扫描终点 / MHz', isNew ? '0.000000' : mhz(c.scan_end_hz)));
+  fields.push(attributeField);
+  addFields(['aprs_ptt', 'aprs_tx_channel', 'aprs_receive'], '高级设置');
   showEditor(vfo ? 'vfo' : 'channel', record, fields);
 }
 function parseEditorTone(kindText, valueText) {
@@ -464,6 +475,19 @@ function applyChannelTool(ws, record, values) {
   }
   throw new Error('未知信道整理操作。');
 }
+function applyCell({ target, key, value, workspaceId, revision }) {
+  const ws = needWorkspace();
+  if (workspaceId !== ws.id || revision !== ws.revision)
+    throw new Error('单元格编辑已过期，工作区已经变化。请重新打开这一格。');
+  // The codec validates the complete locator and field whitelist. A partial
+  // cell value never passes through the full editor's active/attribute path.
+  const next = patchRecordCell(ws, target, key, value);
+  ws.apply(next);
+  if (ws.revision !== revision) state.plan = null;
+  state.edit = null; render();
+  log('已保存单元格到本地工作区，可撤销；设备写入请另行审阅差分。');
+  return { workspaceId: ws.id, revision: ws.revision };
+}
 function applyEditor({ kind, record, values }) {
   const ws = needWorkspace(), edit = state.edit;
   if (!edit || edit.kind !== kind || edit.workspaceId !== ws.id || edit.revision !== ws.revision)
@@ -506,8 +530,8 @@ function applyEditor({ kind, record, values }) {
   } else if (kind === 'si4732' || kind === 'bk1080') {
     const patch = {};
     if ('frequencyMHz' in changes) {
-      if (!values.frequencyMHz.trim() && record.index === 0) throw new Error('VFO 不可清空。');
       patch.frequency_hz = values.frequencyMHz.trim() ? parseMHz(values.frequencyMHz) : 0;
+      if (patch.frequency_hz === 0 && record.index === 0) throw new Error('VFO 不可清空。');
     }
     if ('demodulation' in changes) patch.demodulation = num(values.demodulation, 1, 3, '广播模式');
     if ('bfo_hz' in changes) patch.bfo_hz = num(values.bfo_hz, -16380, 16380, 'BFO / Hz');
@@ -958,6 +982,7 @@ async function action(type, payload = {}) {
         }
         throw new Error('未知记录类型。');
       }
+      case 'save-cell': return applyCell(payload);
       case 'save-editor': return applyEditor(payload);
       case 'edit-bitmap': {
         const ws = needWorkspace(); ws.require(0x45000, 1032); const revision = ws.revision;

@@ -134,7 +134,7 @@ test('real app: recovery persistence failure sends zero WRITE and preserves loca
   const env=environment(),transportState=transportsFor(memory());
   try{
     await startApp();await press(namedButton('载入演示工作区'));
-    await press(required('#view-host tbody tr button'));change(required('[data-field-key="name"]',required('#editor-dialog')),'FONTKEEP');
+    await press(required('#view-host tbody tr .cell-actions button'));change(required('[data-field-key="name"]',required('#editor-dialog')),'FONTKEEP');
     submit(required('#editor-dialog form'));await eventually(()=>!required('#editor-dialog').open,'Channel edit did not save');
     const dirtyBefore=required('#summary-changes').textContent;
     await fonts();await selectFont(env,syntheticFont());await connect();await preview();

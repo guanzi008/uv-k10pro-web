@@ -79,7 +79,7 @@ function change(field, value) {
 function submit(form) { form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); }
 async function nav(view) { await press(required(`[data-view="${view}"]`)); }
 async function editFirstChannel(name) {
-  await press(required('#view-host tbody tr button'));
+  await press(required('#view-host tbody tr .cell-actions button'));
   change(required('[data-field-key="name"]', required('#editor-dialog')), name);
   submit(required('#editor-dialog form'));
   await eventually(() => !required('#editor-dialog').open, 'Channel editor did not save');

@@ -84,7 +84,7 @@ test('real app: offline demo edits survive navigation; FM is shared; device writ
     await eventually(() => document.querySelector('.demo-banner'), 'Synthetic demo banner missing');
     assert.match(required('#workspace-mode').textContent, /演示/);
 
-    await press(required('#view-host tbody tr button'));
+    await press(required('#view-host tbody tr .cell-actions button'));
     assert.equal(required('[data-field-key="modulation"]', required('#editor-dialog')).value, '0', 'Opening a select must preserve the stored FM enum');
     input('name', 'DOMTEST01');
     await saveEditor();
@@ -92,13 +92,13 @@ test('real app: offline demo edits survive navigation; FM is shared; device writ
     assert.match(required('#view-host tbody tr').textContent, /FM/, 'Changing only a name must preserve modulation');
 
     await nav('si4732');
-    await press(required('button', radioRow(1)));
+    await press(required('.cell-actions button', radioRow(1)));
     input('frequencyMHz', '95.900000');
     await saveEditor();
     await nav('bk1080');
     assert.match(radioRow(1).textContent, /95\.900/);
     assert.deepEqual([...document.querySelectorAll('#view-host tbody tr')].map(row => row.cells[1].textContent.trim()).filter(band => band !== 'FM'), []);
-    await press(required('button', radioRow(1)));
+    await press(required('.cell-actions button', radioRow(1)));
     input('frequencyMHz', '96.500000');
     await saveEditor();
     await nav('si4732');
@@ -128,11 +128,11 @@ test('real app: offline demo edits survive navigation; FM is shared; device writ
     assert.equal(required('[data-field-key="custom_enabled"]').value, '1');
     assert.equal(required('[data-field-key="band_2_rx_start"]').value, '145.000000');
     await nav('channels');
-    await press(required('#view-host tbody tr button'));
+    await press(required('#view-host tbody tr .cell-actions button'));
     assert.equal(required('[data-field-key="attribute"]').value, 'auto');
     input('rxMHz', '430.100000'); input('txMHz', '430.100000'); await saveEditor();
     assert.match(required('#view-host tbody tr').textContent, /430\.100/);
-    await press(required('#view-host tbody tr button'));
+    await press(required('#view-host tbody tr .cell-actions button'));
     assert.match(required('#editor-dialog').textContent, /现有属性 0x05/, 'Changing RX must update band attribute from the read plan');
     await press(namedButton('取消', required('#editor-dialog')));
 
@@ -144,19 +144,19 @@ test('real app: offline demo edits survive navigation; FM is shared; device writ
     assert.equal(required('.scan-card .scan-members').textContent.replace(/\s/g, ''), 'CH1CH3CH5');
 
     await nav('contacts');
-    await press(required('#view-host tbody tr button'));
+    await press(required('#view-host tbody tr .cell-actions button'));
     input('name', 'DOMCONTACT'); input('code', '54321');
     await saveEditor();
     assert.match(required('#view-host tbody tr').textContent, /DOMCONTACT.*54321/);
 
     await nav('messages');
-    await press(required('#view-host tbody tr button'));
+    await press(required('#view-host tbody tr .cell-actions button'));
     input('text', 'DOM test message');
     await saveEditor();
     assert.match(required('#view-host tbody tr').textContent, /DOM test message/);
 
     await nav('vfo');
-    await press(required('#view-host tbody tr button'));
+    await press(required('#view-host tbody tr .cell-actions button'));
     input('name', 'DOMVFO'); await saveEditor();
     assert.match(required('#view-host tbody tr').textContent, /DOMVFO/);
 
@@ -268,7 +268,7 @@ test('real app: channel tools, signed BFO, native DAT export and blank channel t
 
     await nav('si4732');
     const band = required('select[aria-label="广播波段"]'); band.value = 'SW'; band.dispatchEvent(new Event('change', { bubbles: true }));
-    await press(required('button', radioRow(1, 'SW')));
+    await press(required('.cell-actions button', radioRow(1, 'SW')));
     input('demodulation', '2'); input('bfo_hz', '-100'); await saveEditor();
     assert.match(radioRow(1, 'SW').textContent, /-100 Hz/);
     await nav('backup'); await press(namedButton('导出官方 DAT'));

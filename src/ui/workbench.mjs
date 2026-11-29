@@ -132,6 +132,7 @@ export function mountWorkbench({onAction} = {}) {
     aprsDraft:{destination:'',destinationSsid:'0',source:'',sourceSsid:'0',addressee:'',path:'',text:''},
     locationDraft:{latitude:'',longitude:'',altitudeMeters:'0'},locationNote:'',
     cpsCsv:{language:'en',encoding:'utf-8'},
+    columnMode:{channels:'common',vfo:'common'},inlineDraft:null,inlinePending:null,
     fontConfirmedPreview:null,fontObservedPreview:null,fontObservedImage:null,fontRevokedPreviews:new Set(),fontWritePending:false,
   };
   let model = {
@@ -148,6 +149,7 @@ export function mountWorkbench({onAction} = {}) {
   let refreshConnectionControls = () => {};
   let writePreviewGeneration = 0;
   let refreshWritePreview = () => {};
+  const inlineTables = new Map();
 
   document.querySelectorAll('[data-icon]').forEach(el=>{
     const name=el.getAttribute('data-icon');
@@ -216,6 +218,7 @@ export function mountWorkbench({onAction} = {}) {
 
   function setBusy(busy,label='正在处理') {
     state.busy=Boolean(busy);state.busyLabel=label;
+    if(state.busy)invalidateInline('操作已开始，未保存的单元格草稿已失效，请在完成后重新编辑。');
     syncFontReview();
     refreshConnectionControls();
     refreshWritePreview();
@@ -319,6 +322,186 @@ export function mountWorkbench({onAction} = {}) {
         selectControl('每页记录数',[25,50,100].map(n=>({value:n,label:`${n} 条/页`})),pageSize,onSize,{class:'select-control page-size'})));
   }
 
+  const commonChannelColumns=[['name','名称'],['rxMHz','接收 / MHz'],['txMHz','发射 / MHz（倒频前）'],['mode','模式'],['power','功率'],['bandwidth','带宽']];
+  const detailedChannelColumns=[['step','步进'],['rxTone','接收亚音'],['txTone','发射亚音'],['scanList','扫描列表'],['reverse','倒频'],['busyLockout','繁忙禁发'],['squelch','静噪']];
+  const targetKey=target=>target&&typeof target==='object'?JSON.stringify(Object.keys(target).sort().map(key=>[key,target[key]])):'';
+  const cellKey=(target,key)=>`${targetKey(target)}:${key}`;
+  const copyCellValue=value=>value&&typeof value==='object'?{...value}:String(value??'');
+  function inlineRow(target) {
+    const identity=targetKey(target);
+    return [...model.channels,...model.vfos,...model.contacts,...Object.values(model.radio).flat()].find(row=>row.editTarget&&targetKey(row.editTarget)===identity);
+  }
+  function inlineField(row,key) { return Array.isArray(row?.editFields)?row.editFields.find(field=>field.key===key):null; }
+  function inlineContext(draft) {
+    return Boolean(draft&&!state.busy&&hasWorkspace()&&draft.workspaceId===model.workspace.id&&draft.revision===model.workspace.revision);
+  }
+  function inlineAllowed(row,field) {
+    return Boolean(row?.editTarget&&field&&!field.disabled&&['text','select','tone'].includes(field.type)
+      &&hasWorkspace()&&model.workspace.id&&Number.isSafeInteger(model.workspace.revision)&&!state.busy);
+  }
+  function invalidateInline(message) {
+    if(state.inlinePending)state.inlinePending.invalidated=true;
+    if(!state.inlineDraft)return;
+    state.inlineDraft=null;
+    if(message)toast(message,'warning');
+  }
+  function syncInlineContext() {
+    const draft=state.inlineDraft;
+    if(!draft)return;
+    const row=inlineRow(draft.target),field=inlineField(row,draft.key);
+    if(inlineContext(draft)&&inlineAllowed(row,field))return;
+    const pending=state.inlinePending;
+    if(pending?.draft===draft&&model.workspace.id===draft.workspaceId&&model.workspace.revision!==draft.revision&&inlineAllowed(row,field)){
+      // save-cell synchronously renders the new revision before resolving.
+      // Its pending token may use the returned revision to continue Tab.
+      state.inlineDraft=null;return;
+    }
+    invalidateInline('工作区或编辑条件已变化，未保存的单元格草稿已失效，请重新编辑。');
+  }
+  function registerInlineTable(view,rows,columns,pageSize) {
+    const cells=[];
+    rows.forEach((row,rowIndex)=>columns.forEach(([key])=>{
+      const field=inlineField(row,key);
+      if(inlineAllowed(row,field))cells.push({target:row.editTarget,key,rowIndex,identity:cellKey(row.editTarget,key)});
+    }));
+    inlineTables.set(view,{cells,pageSize});
+  }
+  function setInlinePage(view,page) {
+    if(view==='channels')state.page=page;
+    else if(view==='si4732'||view==='bk1080')state.radioPages[view]=page;
+    else state.recordPages[view]=page;
+  }
+  function focusInline(part='value') {
+    const input=part==='kind'?host.querySelector('[data-inline-tone-kind]'):host.querySelector('[data-inline-value]')
+      ||host.querySelector('[data-inline-tone-value]:not(:disabled)')||host.querySelector('[data-inline-tone-kind]');
+    input?.focus({preventScroll:true});input?.scrollIntoView?.({block:'nearest',inline:'nearest'});
+  }
+  function beginInline(target,key,view=state.view) {
+    const row=inlineRow(target),field=inlineField(row,key);
+    if(!inlineAllowed(row,field)||state.inlinePending)return;
+    if(state.inlineDraft){
+      if(cellKey(state.inlineDraft.target,state.inlineDraft.key)===cellKey(target,key)){focusInline();return;}
+      state.inlineDraft.error='请先保存或取消当前单元格，再编辑另一格。';renderView();focusInline();return;
+    }
+    state.inlineDraft={target:{...target},key,view,label:field.label||key,value:copyCellValue(field.value),
+      workspaceId:model.workspace.id,revision:model.workspace.revision,error:'',saving:false};
+    renderView();focusInline(field.type==='tone'?'kind':'value');
+  }
+  function cancelInline() {
+    if(state.inlinePending)return;
+    const draft=state.inlineDraft;state.inlineDraft=null;renderView();
+    if(draft)[...host.querySelectorAll('button[data-edit-key]')].find(button=>button.dataset.cellIdentity===cellKey(draft.target,draft.key))?.focus({preventScroll:true});
+  }
+  async function saveInline({direction=0}={}) {
+    const draft=state.inlineDraft;
+    if(!inlineContext(draft)||state.inlinePending)return false;
+    const row=inlineRow(draft.target),field=inlineField(row,draft.key);
+    if(!inlineAllowed(row,field)){syncInlineContext();renderView();return false;}
+    const sequence=inlineTables.get(draft.view)?.cells||[],index=sequence.findIndex(cell=>cell.identity===cellKey(draft.target,draft.key));
+    const candidates=direction>0?sequence.slice(index+1):direction<0?sequence.slice(0,index).reverse():[];
+    const token={draft,invalidated:false,candidates,view:state.view};state.inlinePending=token;draft.saving=true;draft.error='';renderView();
+    const response=await invoke('save-cell',{target:{...draft.target},key:draft.key,value:copyCellValue(draft.value),workspaceId:draft.workspaceId,revision:draft.revision});
+    if(state.inlinePending!==token)return false;
+    state.inlinePending=null;
+    if(!response.ok){
+      if(!token.invalidated&&inlineContext(draft)){
+        draft.saving=false;draft.error=response.error||'保存未完成，请检查输入后重试。';state.inlineDraft=draft;renderView();focusInline();
+      }
+      return false;
+    }
+    if(state.inlineDraft===draft)state.inlineDraft=null;
+    renderView();
+    const result=response.result,returnedContext=!result||typeof result!=='object'
+      ||(result.workspaceId===model.workspace.id&&result.revision===model.workspace.revision);
+    if(token.invalidated||state.busy||model.workspace.id!==draft.workspaceId||!returnedContext||state.view!==token.view)return true;
+    const table=inlineTables.get(draft.view),next=token.candidates.map(candidate=>table?.cells.find(cell=>cell.identity===candidate.identity)).find(Boolean);
+    if(next){setInlinePage(draft.view,Math.floor(next.rowIndex/table.pageSize));beginInline(next.target,next.key,draft.view);}
+    else [...host.querySelectorAll('button[data-edit-key]')].find(button=>button.dataset.cellIdentity===cellKey(draft.target,draft.key))?.focus({preventScroll:true});
+    return true;
+  }
+  function inlineEditor(draft,field) {
+    const editor=element('form',{class:'inline-cell-editor','data-inline-editor':'true','data-edit-key':draft.key,
+      'data-record-target':JSON.stringify(draft.target),'aria-label':`${field.label||field.key}行内编辑`});
+    const helpId='inline-cell-help',errorId='inline-cell-error';
+    const common={class:'inline-input','data-preserve-focus':'true',disabled:draft.saving,autocomplete:'off',
+      'aria-describedby':`${helpId}${draft.error?` ${errorId}`:''}`,'aria-invalid':draft.error?'true':null};
+    if(field.type==='tone'){
+      const tone=draft.value,kind=String(tone.kind??'0');
+      const options=field.options?.length?field.options:[{value:'0',label:'关闭'},{value:'1',label:'CTCSS'},{value:'2',label:'DCS 正码'},{value:'3',label:'DCS 反码'},{value:'4',label:'U23'},{value:'5',label:'U24'}];
+      const type=selectControl(`${field.label}类型`,options,kind,()=>{}, {...common,id:'inline-tone-kind','data-inline-tone-kind':'true'});
+      const input=element('input',{...common,id:'inline-tone-value','data-inline-tone-value':'true',type:'text',value:String(tone.value??''),
+        'aria-label':`${field.label}数值`,inputmode:kind==='1'?'decimal':'numeric',disabled:draft.saving||kind==='0'});
+      const hint=element('p',{class:'inline-cell-help',id:helpId});
+      const updateHelp=()=>{hint.textContent=String(tone.kind)==='0'?'关闭亚音时不使用数值。':String(tone.kind)==='1'?'CTCSS 填 Hz，例如 88.5。':['2','3'].includes(String(tone.kind))?'DCS 填八进制码，例如 023。':'U23 / U24 填十进制原始值。';};
+      type.addEventListener('change',()=>{tone.kind=type.value;input.disabled=draft.saving||type.value==='0';input.inputMode=type.value==='1'?'decimal':'numeric';updateHelp();});
+      input.addEventListener('input',()=>{tone.value=input.value;});updateHelp();
+      editor.append(element('div',{class:'inline-tone-controls'},type,input),hint);
+    }else{
+      let input;
+      if(field.type==='select'){
+        const options=[...(field.options||[])];
+        if(!options.some(option=>String(option.value)===String(draft.value)))options.unshift({value:draft.value,label:`保留原值 ${draft.value}`});
+        input=selectControl(field.label||field.key,options,draft.value,value=>{draft.value=value;},{...common,id:'inline-cell-value','data-inline-value':'true'});
+      }else input=element('input',{...common,id:'inline-cell-value','data-inline-value':'true',type:'text',value:draft.value,
+        'aria-label':field.label||field.key,inputmode:field.inputMode,maxlength:field.maxLength,on:{input:event=>{draft.value=event.target.value;}}});
+      editor.append(input,element('p',{class:'inline-cell-help',id:helpId},field.help||'Enter 保存 · Escape 取消 · Tab 保存并编辑下一格'));
+    }
+    if(draft.error)editor.append(element('p',{id:errorId,class:'inline-cell-error','data-inline-error':'true',role:'alert'},draft.error));
+    const save=button(draft.saving?'保存中':'保存',()=>saveInline(),{small:true,tone:'primary',disabled:draft.saving});save.dataset.inlineSave='true';
+    const cancel=button('取消',cancelInline,{small:true,tone:'quiet',disabled:draft.saving});cancel.dataset.inlineCancel='true';
+    editor.append(element('div',{class:'inline-cell-actions'},save,cancel));
+    editor.addEventListener('submit',event=>{event.preventDefault();void saveInline();});
+    editor.addEventListener('keydown',event=>{
+      if(event.isComposing||event.keyCode===229||draft.saving)return;
+      if(event.key==='Escape'){event.preventDefault();cancelInline();}
+      else if(event.key==='Enter'&&event.target.matches('[data-inline-value], [data-inline-tone-kind], [data-inline-tone-value]')){event.preventDefault();void saveInline();}
+      else if(event.key==='Tab'&&(event.target.matches('[data-inline-value]')||event.target.matches('[data-inline-tone-value]')&&!event.shiftKey
+        ||event.target.matches('[data-inline-tone-kind]')&&(event.shiftKey||String(draft.value.kind)==='0'))){
+        event.preventDefault();void saveInline({direction:event.shiftKey?-1:1});
+      }
+    });
+    return editor;
+  }
+  function inlineCell(row,key,fallback,{className=''}={}) {
+    const field=inlineField(row,key),cell=element('td',{class:className});
+    if(!row.editTarget||!field||!['text','select','tone'].includes(field.type)||field.disabled){cell.append(fallback);if(field?.help)cell.title=field.help;return cell;}
+    const identity=cellKey(row.editTarget,key),draft=state.inlineDraft;
+    cell.classList.add('inline-cell');
+    if(draft&&identity===cellKey(draft.target,draft.key)&&state.view===draft.view){cell.classList.add('is-editing');cell.append(inlineEditor(draft,field));}
+    else cell.append(element('button',{type:'button',class:'inline-cell-open','data-edit-key':key,'data-record-target':JSON.stringify(row.editTarget),
+      'data-cell-identity':identity,disabled:!inlineAllowed(row,field)||Boolean(state.inlinePending),
+      'aria-label':`编辑${field.label||key} · ${row.name||numberOf(row)}`,title:field.help||'点击编辑；修改只保存在本地工作区',
+      on:{click:()=>beginInline(row.editTarget,key)}},field.display!==undefined?display(field.display,'—'):fallback));
+    return cell;
+  }
+  function inlineHint() {
+    return element('div',{class:'notice-line inline-edit-hint'},icon('edit'),element('span',{},'点击单元格编辑；Enter 保存，Escape 取消，Tab 连续编辑。修改只保存在本地工作区，写入设备仍需单独预览和确认。'));
+  }
+  function columnSwitch(view) {
+    return element('div',{class:'column-switch',role:'group','aria-label':'表格列显示'},...['common','detailed'].map(mode=>element('button',{
+      type:'button','data-column-mode':mode,'aria-pressed':String(state.columnMode[view]===mode),class:state.columnMode[view]===mode?'is-active':'',
+      on:{click:()=>{state.columnMode[view]=mode;renderView();}}},mode==='common'?'常用列':'详细列')));
+  }
+  function revealInline() {
+    const draft=state.inlineDraft;if(!draft||state.inlinePending)return;
+    state.view=draft.view;
+    if(draft.view==='channels'){state.query='';state.channelFilter='all';state.modeFilter='all';}
+    else if(draft.view==='si4732'||draft.view==='bk1080'){state.radioQueries[draft.view]='';state.radioBands[draft.view]='all';}
+    else state.recordQueries[draft.view]='';
+    if(Object.hasOwn(state.columnMode,draft.view)&&detailedChannelColumns.some(([key])=>key===draft.key))state.columnMode[draft.view]='detailed';
+    render();
+    const table=inlineTables.get(draft.view),entry=table?.cells.find(cell=>cell.identity===cellKey(draft.target,draft.key));
+    if(entry){setInlinePage(draft.view,Math.floor(entry.rowIndex/table.pageSize));renderView();focusInline();}
+    void invoke('navigate',{view:draft.view});
+  }
+  function hiddenInlineDraft() {
+    const draft=state.inlineDraft;if(!draft||host.querySelector('[data-inline-editor]'))return;
+    host.prepend(element('section',{class:'inline-draft-banner',role:'status','aria-label':'保留的单元格草稿'},
+      element('div',{},element('strong',{},`${draft.label}的未保存草稿已保留`),element('p',{},draft.error||'当前筛选、分页或视图隐藏了正在编辑的单元格。')),
+      element('div',{class:'inline-draft-actions'},button('返回编辑位置',revealInline,{small:true,disabled:draft.saving}),
+        button('保存草稿',()=>saveInline(),{small:true,tone:'primary',disabled:draft.saving}),button('取消草稿',cancelInline,{small:true,disabled:draft.saving}))));
+  }
+
   function renderChannels() {
     if(!hasWorkspace())return element('section',{class:'panel'},emptyState());
     const all=model.channels||[];
@@ -334,47 +517,57 @@ export function mountWorkbench({onAction} = {}) {
     });
     state.page=Math.min(state.page,Math.max(0,Math.ceil(rows.length/state.pageSize)-1));
     const visible=rows.slice(state.page*state.pageSize,(state.page+1)*state.pageSize);
+    const columns=[['number','编号'],...commonChannelColumns.map(([key,label])=>[key,key==='name'?'信道名称':label]),...(state.columnMode.channels==='detailed'?detailedChannelColumns:[])];
+    registerInlineTable('channels',rows,columns,state.pageSize);
     const panel=element('section',{class:'panel'});
     const modes=[...new Set(all.filter(active).map(row=>row.mode).filter(Boolean))];
     panel.append(element('div',{class:'toolbar'},
       element('div',{class:'toolbar-left'},searchField('channel-search','搜索名称、频率或编号',state.query,value=>{state.query=value;state.page=0;renderView();})),
       element('div',{class:'toolbar-right'},element('span',{class:'filter-label'},'筛选'),
         selectControl('信道使用状态',[{value:'active',label:'已使用信道'},{value:'all',label:'所有信道'},{value:'empty',label:'空信道'}],state.channelFilter,value=>{state.channelFilter=value;state.page=0;renderView();}),
-        selectControl('调制模式',[{value:'all',label:'全部模式'},...modes.map(mode=>({value:mode,label:mode}))],state.modeFilter,value=>{state.modeFilter=value;state.page=0;renderView();}))));
-    if(state.selected.size)panel.append(element('div',{class:'selection-toolbar'},element('span',{},`已选择 ${state.selected.size} 个信道`),
+        selectControl('调制模式',[{value:'all',label:'全部模式'},...modes.map(mode=>({value:mode,label:mode}))],state.modeFilter,value=>{state.modeFilter=value;state.page=0;renderView();}),columnSwitch('channels'))));
+    const selectedVisible=visible.filter(row=>state.selected.has(row.index)).length,selectedFiltered=rows.filter(row=>state.selected.has(row.index)).length;
+    const hiddenSelection=state.selected.size-selectedVisible;
+    if(state.selected.size)panel.append(element('div',{class:'selection-toolbar'},element('span',{role:'status','aria-label':'所选信道范围'},
+      `已选择 ${state.selected.size} 个信道 · 当前页 ${selectedVisible} · 其他页 ${selectedFiltered-selectedVisible} · 筛选外 ${state.selected.size-selectedFiltered}`),
       element('div',{},button('取消选择',()=>{state.selected.clear();renderView();},{tone:'quiet',small:true}),
+        hiddenSelection?button('取消不可见选择',()=>{const shown=new Set(visible.map(row=>row.index));for(const index of state.selected)if(!shown.has(index))state.selected.delete(index);renderView();},{small:true,disabled:state.busy}):null,
         button('复制',()=>invoke('copy-channels',{indexes:[...state.selected]}),{small:true,disabled:state.busy}),
         button('剪切',()=>invoke('copy-channels',{indexes:[...state.selected],cut:true}),{small:true,disabled:state.busy}),
         button('移动',()=>invoke('channel-tool',{operation:'move',indexes:[...state.selected]}),{small:true,disabled:state.busy}),
         button('排序存储',()=>invoke('channel-tool',{operation:'sort',indexes:[...state.selected]}),{small:true,disabled:state.busy}),
         button('批量参数',()=>invoke('channel-tool',{operation:'batch',indexes:[...state.selected]}),{small:true,disabled:state.busy}),
-        button('清空所选',()=>invoke('delete-channels',{indexes:[...state.selected]}),{tone:'danger-outline',small:true,iconName:'trash',disabled:state.busy}))));
+        button('清空所选',()=>invoke('delete-channels',{indexes:[...state.selected]}),{tone:'danger-outline',small:true,iconName:'trash',disabled:state.busy})),
+      hiddenSelection?element('p',{class:'selection-scope-note'},'批量操作会作用于全部已选信道，包括其他页和筛选外的记录。'):null));
     panel.append(element('div',{class:'toolbar'},element('div',{class:'toolbar-left'},
+      button('选择全部筛选结果',()=>{for(const row of rows)state.selected.add(row.index);renderView();},{small:true,disabled:state.busy||!rows.length||rows.every(row=>state.selected.has(row.index))}),
       button(`粘贴${model.workspace.clipboardCount?` ${model.workspace.clipboardCount} 个信道`:''}`,()=>invoke('channel-tool',{operation:'paste',indexes:[...state.selected]}),{small:true,disabled:state.busy||!model.workspace.clipboardCount}),
       button('按步进生成',()=>invoke('channel-tool',{operation:'generate',indexes:[...state.selected]}),{small:true,disabled:state.busy})),
       element('div',{class:'toolbar-right'},button('撤销',()=>invoke('undo'),{small:true,disabled:state.busy||!model.workspace.canUndo}),
         button('重做',()=>invoke('redo'),{small:true,disabled:state.busy||!model.workspace.canRedo}))));
     const pageChecked=visible.length>0&&visible.every(row=>state.selected.has(row.index));
-    const selectAll=element('input',{type:'checkbox',checked:pageChecked,indeterminate:!pageChecked&&visible.some(row=>state.selected.has(row.index)),'aria-label':'选择本页所有信道',on:{change:event=>{
+    const selectAll=element('input',{type:'checkbox',checked:pageChecked,disabled:state.busy,indeterminate:!pageChecked&&visible.some(row=>state.selected.has(row.index)),'aria-label':'选择本页所有信道',on:{change:event=>{
       visible.forEach(row=>event.target.checked?state.selected.add(row.index):state.selected.delete(row.index));renderView();
     }}});
-    const columns=[['number','编号'],['name','信道名称'],['rxMHz','接收 / MHz'],['txMHz','发射 / MHz'],['mode','模式'],['power','功率'],['bandwidth','带宽']];
     const head=element('tr',{},element('th',{class:'cell-check',scope:'col'},selectAll));
-    for(const [field,label]of columns)head.append(element('th',{scope:'col'},element('button',{type:'button',class:`table-sort${state.sort.key===field?' is-sorted':''}`,title:`按${label}排序`,on:{click:()=>{
+    for(const [field,label]of columns)head.append(element('th',{scope:'col',class:field==='number'?'cell-number':''},element('button',{type:'button',class:`table-sort${state.sort.key===field?' is-sorted':''}`,title:`按${label}排序`,on:{click:()=>{
       state.sort={key:field,direction:state.sort.key===field?-state.sort.direction:1};renderView();
     }}},label,icon('sort'))));
     head.append(element('th',{scope:'col',class:'cell-actions'},element('span',{class:'sr-only'},'操作')));
     const body=element('tbody');
     for(const row of visible){
       const tr=element('tr',{class:[state.selected.has(row.index)?'is-selected':'',!active(row)?'is-empty':'',row.modified?'is-modified':''].filter(Boolean).join(' ')});
-      tr.append(element('td',{class:'cell-check'},element('input',{type:'checkbox',checked:state.selected.has(row.index),'aria-label':`选择信道 ${numberOf(row)}`,on:{change:event=>{event.target.checked?state.selected.add(row.index):state.selected.delete(row.index);renderView();}}})),
-        element('td',{class:'cell-number mono'},numberOf(row)),element('td',{class:'cell-name',title:row.name||''},active(row)?display(row.name,'未命名'):element('span',{class:'empty-value'},'空信道')),
-        element('td',{class:'cell-frequency'},active(row)?display(row.rxMHz):'—'),element('td',{class:'cell-frequency'},active(row)?display(row.txMHz):'—'),
-        element('td',{},active(row)?pill(display(row.mode),'blue'):'—'),element('td',{},active(row)?display(row.power):'—'),element('td',{},active(row)?display(row.bandwidth):'—'),
-        element('td',{class:'cell-actions'},iconButton('edit',`编辑信道 ${numberOf(row)}`,()=>invoke('edit-channel',{record:row,index:row.index}),state.busy)));
+      tr.append(element('td',{class:'cell-check'},element('input',{type:'checkbox',checked:state.selected.has(row.index),disabled:state.busy,'aria-label':`选择信道 ${numberOf(row)}`,on:{change:event=>{event.target.checked?state.selected.add(row.index):state.selected.delete(row.index);renderView();}}})));
+      for(const [key]of columns){
+        const className=key==='number'?'cell-number mono':key==='name'?'cell-name':['rxMHz','txMHz'].includes(key)?'cell-frequency':'';
+        const fallback=key==='number'?numberOf(row):key==='name'?active(row)?display(row.name,'未命名'):element('span',{class:'empty-value'},'空信道')
+          :active(row)?key==='mode'?pill(display(row.mode),'blue'):display(row[key]):'—';
+        tr.append(inlineCell(row,key,fallback,{className}));
+      }
+      tr.append(element('td',{class:'cell-actions'},iconButton('edit',`编辑信道 ${numberOf(row)}`,()=>invoke('edit-channel',{record:row,index:row.index}),state.busy)));
       body.append(tr);
     }
-    panel.append(element('div',{class:'table-wrap'},element('table',{class:'data-table'},element('thead',{},head),body)));
+    panel.append(inlineHint(),element('div',{class:'table-wrap inline-table-wrap','data-inline-table':'channels'},element('table',{class:'data-table inline-data-table channel-data-table'},element('thead',{},head),body)));
     if(!visible.length)panel.append(element('div',{class:'no-matches'},query?'没有匹配的信道，请调整搜索条件。':'当前筛选没有记录，可切换为所有信道。'));
     panel.append(tableFooter({total:rows.length,page:state.page,pageSize:state.pageSize,totalSlots:all.length,onPage:value=>{state.page=value;renderView();},onSize:value=>{state.pageSize=Number(value);state.page=0;renderView();}}));
     return panel;
@@ -391,24 +584,25 @@ export function mountWorkbench({onAction} = {}) {
     const pageSize=state.pageSize;
     state.radioPages[chip]=Math.min(state.radioPages[chip],Math.max(0,Math.ceil(rows.length/pageSize)-1));
     const page=state.radioPages[chip],visible=rows.slice(page*pageSize,(page+1)*pageSize);
+    registerInlineTable(chip,rows,[['frequency'],['mode'],...(chip==='si4732'?[['bfo']]:[])],pageSize);
     const panel=element('section',{class:'panel radio-panel'});
     panel.append(element('div',{class:'chip-tabs'},...['si4732','bk1080'].map(name=>element('button',{type:'button',class:`chip-tab${chip===name?' is-active':''}`,on:{click:()=>navigate(name)}},name==='si4732'?'Si4732 · 多波段':'BK1080 · FM'))));
     panel.append(element('div',{class:'toolbar'},element('div',{class:'toolbar-left'},searchField(`radio-search-${chip}`,'搜索存台、频率或波段',state.radioQueries[chip],value=>{state.radioQueries[chip]=value;state.radioPages[chip]=0;renderView();})),
       element('div',{class:'toolbar-right'},element('span',{class:'toolbar-count'},`${all.filter(active).length} 个有效记录`),selectControl('广播波段',[{value:'all',label:'全部波段'},...bands.map(band=>({value:band,label:String(band).toUpperCase()}))],state.radioBands[chip],value=>{state.radioBands[chip]=value;state.radioPages[chip]=0;renderView();}))));
     const headings=['编号','波段','名称','频率','模式',...(chip==='si4732'?['BFO / Hz']:[]),'状态','操作'];
-    const head=element('tr',{},...headings.map(label=>element('th',{scope:'col'},label)));
+    const head=element('tr',{},...headings.map((label,index)=>element('th',{scope:'col',class:index===0?'cell-number':''},label)));
     const body=element('tbody');
     for(const row of visible){
       const isVfo=row.is_vfo===true||String(row.number).toLowerCase()==='vfo';
       const tr=element('tr',{class:[!active(row)?'is-empty':'',row.modified?'is-modified':''].filter(Boolean).join(' ')});
       tr.append(element('td',{class:'cell-number mono'},isVfo?'VFO':numberOf(row)),element('td',{},pill(display(row.band).toUpperCase(),'blue')),
-        element('td',{class:'cell-name'},display(row.name,isVfo?'当前频率':'—')),element('td',{class:'cell-frequency'},active(row)?display(row.frequency):'—'),element('td',{},active(row)?display(row.mode):'—'));
-      if(chip==='si4732')tr.append(element('td',{class:'mono'},active(row)?display(row.bfo):'—'));
+        element('td',{class:'cell-name'},display(row.name,isVfo?'当前频率':'—')),inlineCell(row,'frequency',active(row)?display(row.frequency):'—',{className:'cell-frequency'}),inlineCell(row,'mode',active(row)?display(row.mode):'—'));
+      if(chip==='si4732')tr.append(inlineCell(row,'bfo',active(row)?display(row.bfo):'—',{className:'mono'}));
       tr.append(element('td',{},pill(active(row)?(isVfo?'VFO':'已保存'):'空槽',active(row)?'green':'outline')),
         element('td',{class:'cell-actions'},iconButton('edit',`编辑 ${String(row.band||'')} ${isVfo?'VFO':`存台 ${numberOf(row)}`}`,()=>invoke('edit-radio',{chip,record:row,index:row.index}),state.busy)));
       body.append(tr);
     }
-    panel.append(element('div',{class:'table-wrap'},element('table',{class:'data-table'},element('thead',{},head),body)));
+    panel.append(inlineHint(),element('div',{class:'table-wrap inline-table-wrap','data-inline-table':chip},element('table',{class:'data-table inline-data-table'},element('thead',{},head),body)));
     if(!visible.length)panel.append(element('div',{class:'no-matches'},all.length?'没有匹配的存台。':'当前工作区尚未载入这一接收芯片的存台区域。'));
     panel.append(tableFooter({total:rows.length,page,pageSize,onPage:value=>{state.radioPages[chip]=value;renderView();},onSize:value=>{state.pageSize=Number(value);state.radioPages[chip]=0;renderView();}}));
     panel.append(element('div',{class:'notice-line'},icon('info'),element('span',{},chip==='si4732'?'Si4732 各波段记录分开编辑；VFO 与存台记录明确区分。BFO 使用带符号 Hz，以 10 Hz 为编辑步进。':'BK1080 只提供 FM 存台编辑。选择此视图不会改变设备的接收芯片类型，也不表示已检测到该芯片。')));
@@ -513,7 +707,7 @@ export function mountWorkbench({onAction} = {}) {
 
   function renderRecords(view) {
     const configs={
-      vfo:{key:'vfos',kind:'vfo',icon:'sliders',columns:[['band','频段'],['side','VFO'],['name','名称'],['rxMHz','接收 / MHz'],['txMHz','发射 / MHz'],['mode','模式'],['power','功率']]},
+      vfo:{key:'vfos',kind:'vfo',icon:'sliders',columns:[['band','频段'],['side','VFO'],...commonChannelColumns,...(state.columnMode.vfo==='detailed'?detailedChannelColumns:[])]},
       contacts:{key:'contacts',kind:'contact',icon:'contacts',columns:[['number','编号'],['type','信令类型'],['name','名称'],['code','信令编码']]},
       messages:{key:'messages',kind:'message',icon:'message',columns:[['number','编号'],['name','名称 / 用途'],['text','文本内容']]},
     };
@@ -524,22 +718,25 @@ export function mountWorkbench({onAction} = {}) {
     const size=state.pageSize;
     state.recordPages[view]=Math.min(state.recordPages[view],Math.max(0,Math.ceil(rows.length/size)-1));
     const page=state.recordPages[view],visible=rows.slice(page*size,(page+1)*size);
+    registerInlineTable(view,rows,config.columns,size);
     const panel=element('section',{class:'panel'});
-    panel.append(element('div',{class:'toolbar'},element('div',{class:'toolbar-left'},searchField(`records-search-${view}`,'搜索名称、编号或内容',state.recordQueries[view],value=>{state.recordQueries[view]=value;state.recordPages[view]=0;renderView();})),element('span',{class:'toolbar-count'},`${all.length} 个记录槽位`)));
-    const table=element('table',{class:'data-table'}),body=element('tbody');
-    table.append(element('thead',{},element('tr',{},...config.columns.map(([,label])=>element('th',{scope:'col'},label)),element('th',{scope:'col'},'操作'))));
+    panel.append(element('div',{class:'toolbar'},element('div',{class:'toolbar-left'},searchField(`records-search-${view}`,'搜索名称、编号或内容',state.recordQueries[view],value=>{state.recordQueries[view]=value;state.recordPages[view]=0;renderView();})),
+      element('div',{class:'toolbar-right'},element('span',{class:'toolbar-count'},`${all.length} 个记录槽位`),view==='vfo'?columnSwitch('vfo'):null)));
+    const table=element('table',{class:`data-table${view!=='messages'?' inline-data-table':''}`}),body=element('tbody');
+    table.append(element('thead',{},element('tr',{},...config.columns.map(([,label],index)=>element('th',{scope:'col',class:index===0?'cell-number':''},label)),element('th',{scope:'col'},'操作'))));
     for(const row of visible){
       const tr=element('tr',{class:[!active(row)?'is-empty':'',row.modified?'is-modified':''].filter(Boolean).join(' ')});
       for(const[key]of config.columns){
         const value=key==='number'?numberOf(row):row[key];
-        const cell=element('td',{class:key==='rxMHz'||key==='txMHz'?'cell-frequency':key==='number'||key==='code'?'mono':key==='name'?'cell-name':''},display(value));
+        const cell=inlineCell(row,key,display(value),{className:key==='rxMHz'||key==='txMHz'?'cell-frequency':key==='number'||key==='band'?'cell-number mono':key==='code'?'mono':key==='name'?'cell-name':''});
         if(key==='text'){cell.style.whiteSpace='normal';cell.style.minWidth='230px';cell.style.maxWidth='560px';cell.style.overflowWrap='anywhere';}
         tr.append(cell);
       }
       tr.append(element('td',{class:'cell-actions'},iconButton('edit',`编辑记录 ${numberOf(row)}`,()=>invoke('edit-record',{kind:config.kind,record:row,index:row.index}),state.busy)));
       body.append(tr);
     }
-    table.append(body);panel.append(element('div',{class:'table-wrap'},table));
+    table.append(body);if(view!=='messages')panel.append(inlineHint());
+    panel.append(element('div',{class:`table-wrap${view!=='messages'?' inline-table-wrap':''}`,'data-inline-table':view},table));
     if(!visible.length)panel.append(element('div',{class:'no-matches'},'没有匹配的记录。'));
     panel.append(tableFooter({total:rows.length,page,pageSize:size,onPage:value=>{state.recordPages[view]=value;renderView();},onSize:value=>{state.pageSize=Number(value);state.recordPages[view]=0;renderView();}}));
     return panel;
@@ -816,15 +1013,20 @@ export function mountWorkbench({onAction} = {}) {
   function renderView() {
     const focused=host.contains(document.activeElement)&&document.activeElement?.dataset.preserveFocus ? document.activeElement : null;
     const focusId=focused?.id,start=focused?.selectionStart,end=focused?.selectionEnd;
+    const scroll=host.querySelector('.inline-table-wrap'),scrollView=scroll?.dataset.inlineTable,scrollLeft=scroll?.scrollLeft,scrollTop=scroll?.scrollTop;
     host.replaceChildren();
     if(model.connection.state==='connected'&&model.connection.passwordRequired)host.append(element('div',{class:'info-banner warning'},icon('shield'),element('span',{},`设备要求密码认证。请使用上方“输入设备密码”完成正常认证，随后读取本次设备${state.view==='fonts'?'字库':'配置'}。密码不写入工作区或连接日志。`)));
     if(model.workspace?.mode==='demo'&&state.view!=='fonts')host.append(element('div',{class:'demo-banner'},element('span',{},element('strong',{},'演示工作区'), ' · 当前记录由合成数据生成，可体验编辑与差分，不代表任何实机读数。'),button('导入自己的备份',importFile,{tone:'quiet',small:true,disabled:state.busy})));
     const views={channels:renderChannels,vfo:()=>renderRecords('vfo'),contacts:()=>renderRecords('contacts'),messages:()=>renderRecords('messages'),live:renderLive,si4732:()=>renderRadio('si4732'),bk1080:()=>renderRadio('bk1080'),settings:renderSettings,scans:renderScans,backup:renderBackup,fonts:renderFonts,logs:renderLogs};
     host.append(views[state.view]());
+    hiddenInlineDraft();
+    const replacementScroll=host.querySelector('.inline-table-wrap');
+    if(scroll&&replacementScroll&&replacementScroll.dataset.inlineTable===scrollView){replacementScroll.scrollLeft=scrollLeft;replacementScroll.scrollTop=scrollTop;}
     if(focusId){const replacement=document.getElementById(focusId);replacement?.focus({preventScroll:true});if(replacement?.setSelectionRange&&start!=null)replacement.setSelectionRange(start,end);}
   }
 
   function render(update={}) {
+    const onlyLogs=Object.keys(update).length===1&&Object.hasOwn(update,'logs');
     model={...model,...update,workspace:{...model.workspace,...update.workspace},connection:{...model.connection,...update.connection},radio:{...model.radio,...update.radio},capabilities:{...model.capabilities,...update.capabilities},font:{...model.font,...update.font}};
     // A partial workspace/connection update must not erase state such as the
     // target identity or writable gate. Callers normally provide full objects.
@@ -835,10 +1037,11 @@ export function mountWorkbench({onAction} = {}) {
     if((model.connection.state!=='connected'||!model.connection.passwordRequired)&&byId('authentication-dialog').open)byId('authentication-dialog').close();
     for(const name of ['channels','vfos','contacts','messages','settingsGroups','scans','changes','logs'])if(!Array.isArray(model[name]))model[name]=[];
     const nextId=model.workspace.id||`${model.workspace.mode}:${model.workspace.name}:${model.workspace.bytes}`;
-    if(workspaceId!==nextId){workspaceId=nextId;state.selected.clear();state.settingsDrafts.clear();state.page=0;state.radioPages={si4732:0,bk1080:0};}
+    if(workspaceId!==nextId){workspaceId=nextId;state.selected.clear();state.settingsDrafts.clear();state.page=0;state.radioPages={si4732:0,bk1080:0};inlineTables.clear();}
+    syncInlineContext();
     const ids=new Set(model.channels.map(row=>row.index));
     for(const id of state.selected)if(!ids.has(id))state.selected.delete(id);
-    renderChrome();renderView();
+    renderChrome();if(!onlyLogs||state.view==='logs')renderView();
   }
 
   function openEditor(kind,record,fields=[]) {
@@ -1086,9 +1289,9 @@ export function mountWorkbench({onAction} = {}) {
 
   function openWritePreview({changes=model.changes,summary,canWrite=false,reason=''}={}) {
     const dialog=byId('preview-dialog');
-    const generation=++writePreviewGeneration,previewWorkspaceId=model.workspace.id;
+    const generation=++writePreviewGeneration,previewWorkspaceId=model.workspace.id,previewRevision=model.workspace.revision;
     const isCurrent=()=>generation===writePreviewGeneration&&dialog.open;
-    let invalidated=false,submitting=false,eligible=false;
+    let invalidated=false,invalidationMessage='',submitting=false,eligible=false;
     dialog.replaceChildren(modalHeader('审阅写入差分','preview-title','核对本次具体修改，再确认写入当前连接的设备。',dialog));
     const body=element('div',{class:'modal-body'});
     const details=typeof summary==='object'&&summary?summary:{};
@@ -1116,14 +1319,19 @@ export function mountWorkbench({onAction} = {}) {
     function refresh(){
       if(!isCurrent())return;
       const connectionReady=model.connection.state==='connected'&&model.connection.writable;
-      if(canWrite&&(!connectionReady||previewWorkspaceId!==model.workspace.id))invalidated=true;
+      if(canWrite&&(!connectionReady||previewWorkspaceId!==model.workspace.id||previewRevision!==model.workspace.revision)){
+        invalidated=true;
+        invalidationMessage=!connectionReady?'本次写入预览已失效。请在连接并读取设备后重新打开预览。'
+          :previewWorkspaceId!==model.workspace.id?'工作区已替换，本次写入预览已失效。请重新审阅当前工作区并检查写入条件。'
+          :'本地修改已变化，本次写入预览已失效。请重新打开写入预览，核对当前差分。';
+      }
       eligible=Boolean(canWrite&&!invalidated&&connectionReady&&changes.length);
       if(!eligible)checkbox.checked=false;
       checkbox.disabled=!eligible||state.busy||submitting;
       write.disabled=!eligible||!checkbox.checked||state.busy||submitting;
       const latestReason=model.connection.reason||reason;
       const message=invalidated
-        ?`${!connectionReady&&latestReason?`${latestReason} `:''}本次写入预览已失效。请在连接并读取设备后重新打开预览。`
+        ?`${!connectionReady&&latestReason?`${latestReason} `:''}${invalidationMessage}`
         :!canWrite||!changes.length
           ?reason||latestReason||'当前仅能审阅离线差分。连接并核对目标设备、读取完整基线后才能写入。'
           :reason||latestReason;

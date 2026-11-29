@@ -2,6 +2,57 @@
 @layer base, layout, components, views, responsive;
 
 @layer views {
+  .inline-table-wrap{max-height:min(70vh,800px);overflow:auto;overscroll-behavior:contain;scroll-padding-top:48px}
+  .data-table.inline-data-table{border-collapse:separate;border-spacing:0}
+  .inline-data-table thead th{position:sticky;top:0;z-index:4;background:#f5f8fb;box-shadow:0 1px 0 #dce5ed}
+  .inline-data-table .cell-number{position:sticky;left:0;z-index:2;min-width:59px;background:var(--inline-row-surface,#fff);box-shadow:1px 0 0 #e5edf3}
+  .inline-data-table thead .cell-number{z-index:6;background:#f5f8fb}
+  .channel-data-table .cell-check{position:sticky;left:0;z-index:3;min-width:44px;width:44px;max-width:44px;background:var(--inline-row-surface,#fff)}
+  .channel-data-table .cell-number{left:44px}
+  .channel-data-table thead .cell-check{z-index:7;background:#f5f8fb}
+  .inline-data-table tr.is-selected{--inline-row-surface:#edf7fc}
+  .inline-data-table tbody tr:hover{--inline-row-surface:#f6fafd}
+  .inline-data-table td.inline-cell{padding:5px 8px;min-width:100px}
+  .inline-data-table td.inline-cell.cell-frequency{min-width:155px}
+  .inline-data-table td.inline-cell.cell-name{min-width:145px}
+  .inline-cell-open{display:block;width:100%;min-height:38px;text-align:left;padding:7px 8px;border:1px solid transparent;border-radius:5px;background:transparent;font:inherit;white-space:nowrap}
+  .inline-cell-open:hover:not(:disabled){border-color:#a7cbdc;background:#eef8fc;color:#075d82}
+  .inline-cell-open:focus-visible{outline-offset:0}
+  .inline-data-table td.is-editing{min-width:225px;vertical-align:top;background:#f4fafd}
+  .inline-cell-editor{padding:9px;border:1px solid #97c5d8;border-radius:7px;background:#fff;min-width:200px;white-space:normal;box-shadow:0 2px 7px #245e7910}
+  .inline-input{width:100%;min-width:95px;min-height:34px;padding:5px 8px;border:1px solid #b9cbd8;border-radius:5px;background:#fff;color:var(--ink);font-size:.8125rem;line-height:1.5}
+  .inline-input[aria-invalid=true]{border-color:#c85151}
+  .inline-input:disabled{background:#f0f4f7;color:#81919e}
+  .inline-tone-controls{display:flex;align-items:center;gap:6px;min-width:230px}
+  .inline-tone-controls select{width:116px;flex-shrink:0}
+  .inline-tone-controls input{min-width:90px}
+  .inline-cell-help,.inline-cell-error{font-family:inherit;font-size:.6875rem;line-height:1.65;white-space:normal;overflow-wrap:anywhere;margin:6px 0;color:var(--muted);max-width:290px}
+  .inline-cell-error{color:#ac3434}
+  .inline-cell-actions{display:flex;justify-content:flex-end;gap:5px;margin-top:7px}
+  .inline-cell-actions .button-small{font-family:inherit;font-size:.75rem;min-height:29px;padding:3px 9px}
+  .inline-edit-hint{border-top:1px solid #e8eef3;border-bottom:1px solid #e8eef3;color:#59788e;font-size:.75rem;line-height:1.7}
+  .column-switch{display:inline-flex;align-items:center;padding:3px;gap:2px;border:1px solid #d7e3ec;border-radius:7px;background:#f6f9fc;white-space:nowrap}
+  .column-switch button{background:transparent;border:0;border-radius:4px;padding:5px 10px;min-height:29px;font-size:.75rem;color:#617b8f}
+  .column-switch button.is-active{background:#fff;color:#145f82;box-shadow:0 1px 4px #1d4c6a18;font-weight:650}
+  .selection-scope-note{flex-basis:100%;font-size:.75rem;line-height:1.6;color:#65798a}
+  .inline-draft-banner{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;padding:15px 18px;margin-bottom:16px;background:#fff8e9;border:1px solid #ead8b4;border-radius:8px;color:#7d5d2c;font-size:.8125rem}
+  .inline-draft-banner p{font-size:.75rem;margin-top:4px;line-height:1.7}
+  .inline-draft-actions{display:flex;flex-wrap:wrap;gap:7px}
+}
+
+@layer responsive {
+  @media(max-width:720px){
+    .inline-table-wrap{max-height:66vh}
+    .inline-cell-open{min-height:44px;padding:8px}
+    .inline-input{font-size:16px;min-height:44px}
+    .inline-cell-actions .button-small,.inline-draft-actions .button-small,.column-switch button{min-height:40px}
+    .inline-draft-banner{padding:13px}
+    .inline-draft-actions{width:100%}
+    .inline-draft-actions .button{flex:1}
+  }
+}
+
+@layer views {
   .font-intro p{margin-top:4px}
   .font-source-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;margin-bottom:18px}
   .font-panel{min-width:0;padding:24px}
