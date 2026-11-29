@@ -37,6 +37,7 @@ const ICONS = {
   clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   contacts:'<rect x="5" y="3" width="15" height="18" rx="2"/><path d="M3 7h4m-4 5h4m-4 5h4"/><circle cx="13" cy="9" r="2"/><path d="M9 17v-1a4 4 0 0 1 8 0v1"/>',
   message:'<path d="M21 14a3 3 0 0 1-3 3H9l-6 4V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v8Z"/><path d="M7 8h10M7 12h7"/>',
+  font:'<path d="m4 20 6-16h4l6 16M7 14h10M9 4h6"/>',
 };
 
 const VIEW_META = {
@@ -50,6 +51,7 @@ const VIEW_META = {
   messages:['消息与文本','MESSAGES & TEXT','编辑对应数据区中的文本记录，按字段编码和长度保存。'],
   live:['APRS 实时收发','LIVE APRS','预览消息后单次发送，查看设备上报，并按需同步位置和时间。'],
   backup:['备份与差分','BACKUP & REVIEW','保存可恢复的工作区，并逐项核对本次修改涉及的字节。'],
+  fonts:['字库备份与写入','FONT LIBRARY','备份电台字库，检查本地字库文件，再预览写入并读回核对。'],
   logs:['连接日志','CONNECTION DIAGNOSTICS','查看会话、读写进度与校验结果，定位设备连接问题。'],
 };
 
@@ -130,12 +132,14 @@ export function mountWorkbench({onAction} = {}) {
     aprsDraft:{destination:'',destinationSsid:'0',source:'',sourceSsid:'0',addressee:'',path:'',text:''},
     locationDraft:{latitude:'',longitude:'',altitudeMeters:'0'},locationNote:'',
     cpsCsv:{language:'en',encoding:'utf-8'},
+    fontConfirmedPreview:null,fontObservedPreview:null,fontObservedImage:null,fontRevokedPreviews:new Set(),fontWritePending:false,
   };
   let model = {
     workspace:{id:'empty',name:'尚未载入',mode:'empty',bytes:0,dirtyBytes:0,modifiedCount:0,complete:false},
     connection:{state:'disconnected',label:'UV-K10 Pro',transport:'',version:'',writable:false},
     channels:[],vfos:[],contacts:[],messages:[],radio:{si4732:[],bk1080:[]},settingsGroups:[],scans:[],changes:[],logs:[],
     live:{canOperate:false,canLocate:false,preview:null,events:[],defaults:{}},
+    font:{canRead:false,canWrite:false,reason:'连接 UV-K10 Pro 并完成正常认证后，可读取字库或准备写入。',ranges:[],fullBackupRange:null,fileAccept:'',backup:null,image:null,preview:null,result:null},
     capabilities:{serial:'serial' in navigator,usb:'usb' in navigator,ble:'bluetooth' in navigator,features:[]},
   };
   let workspaceId = 'empty';
@@ -212,6 +216,7 @@ export function mountWorkbench({onAction} = {}) {
 
   function setBusy(busy,label='正在处理') {
     state.busy=Boolean(busy);state.busyLabel=label;
+    syncFontReview();
     refreshConnectionControls();
     refreshWritePreview();
     renderChrome();
@@ -222,6 +227,7 @@ export function mountWorkbench({onAction} = {}) {
 
   function renderChrome() {
     const {workspace:w,connection:c}=model;
+    const fontView=state.view==='fonts';
     const meta=VIEW_META[state.view];
     byId('breadcrumb-current').textContent=meta[0];
     byId('page-title').textContent=meta[0];
@@ -238,11 +244,12 @@ export function mountWorkbench({onAction} = {}) {
     byId('connection-dot').className=`state-indicator${c.state!=='disconnected'?` is-${c.state}`:''}`;
     const transport={serial:'串口',usb:'USB CDC',ble:'蓝牙'}[c.transport]||'';
     byId('connection-detail').textContent=c.state==='connected'
-      ? [c.label||'设备',transport,c.version?`固件 ${c.version}`:'',c.passwordRequired?'设备要求认证':c.writable?'写入基线已就绪':c.reason||'读取并核对后可写入'].filter(Boolean).join(' · ')
+      ? [c.label||'设备',transport,c.version?`固件 ${c.version}`:'',c.passwordRequired?'设备要求认证':fontView?model.font.reason||'字库操作使用独立的读取基线':c.writable?'写入基线已就绪':c.reason||'读取并核对后可写入'].filter(Boolean).join(' · ')
       : c.reason||'可先导入备份，在本地编辑配置';
     const modeText={empty:'没有工作区',demo:'演示数据',offline:'离线文件',device:'设备数据'}[w.mode]||'离线文件';
-    byId('workspace-mode').textContent=modeText;
-    byId('workspace-mode').className=`workspace-mode${w.mode==='demo'?' is-demo':w.mode==='device'?' is-device':''}`;
+    byId('workspace-mode').textContent=fontView?'字库工具':modeText;
+    byId('workspace-mode').className=`workspace-mode${!fontView&&w.mode==='demo'?' is-demo':!fontView&&w.mode==='device'?' is-device':''}`;
+    byId('workspace-summary').hidden=fontView;
     byId('summary-name').textContent=w.mode==='empty'?'尚未载入':w.name||'未命名工作区';
     byId('summary-name').title=w.name||'';
     const rows=state.view==='si4732'||state.view==='bk1080'?model.radio?.[state.view]||[]:model.channels||[];
@@ -266,7 +273,8 @@ export function mountWorkbench({onAction} = {}) {
     byId('write-button').disabled=state.busy||!hasWorkspace()||!Number(w.dirtyBytes||0);
     byId('write-button').title=Number(w.dirtyBytes||0)?'审阅具体修改后再确认写入':'当前工作区没有待写入修改';
     byId('import-button').disabled=state.busy;
-    byId('footer-status').textContent=w.mode==='demo'?'演示工作区未连接任何实机':w.dirtyBytes?`${Number(w.dirtyBytes).toLocaleString('zh-CN')} 字节修改尚未写入设备`:'修改先保存在工作区';
+    for(const id of ['import-button','read-button','write-button'])byId(id).hidden=fontView;
+    byId('footer-status').textContent=fontView?'字库文件在本浏览器检查；写入前需审阅具体预览':w.mode==='demo'?'演示工作区未连接任何实机':w.dirtyBytes?`${Number(w.dirtyBytes).toLocaleString('zh-CN')} 字节修改尚未写入设备`:'修改先保存在工作区';
     const progress=c.progress;
     byId('task-progress').hidden=!state.busy&&!progress;
     byId('task-progress-label').textContent=progress?.label||state.busyLabel||'正在处理';
@@ -624,6 +632,137 @@ export function mountWorkbench({onAction} = {}) {
     fragment.append(history);return fragment;
   }
 
+  function fontSessionReady() {
+    return model.connection.state==='connected'&&!model.connection.passwordRequired&&model.font.canWrite===true;
+  }
+
+  function syncFontReview() {
+    const font=model.font,previewId=font.preview?.id??null,imageId=font.image?.id??null;
+    // A lost connection or a changed file permanently revokes the old review,
+    // even if the controller later supplies the same stale preview again.
+    if(state.fontObservedPreview&&(!fontSessionReady()||previewId!==state.fontObservedPreview||imageId!==state.fontObservedImage||font.image?.valid!==true||font.preview?.canWrite!==true))
+      state.fontRevokedPreviews.add(state.fontObservedPreview);
+    if(previewId&&font.preview.imageId!==imageId)state.fontRevokedPreviews.add(previewId);
+    state.fontObservedPreview=previewId;state.fontObservedImage=imageId;
+    if(state.fontConfirmedPreview!==previewId||!fontPreviewEligible(previewId))state.fontConfirmedPreview=null;
+  }
+
+  function fontPreviewEligible(previewId) {
+    const font=model.font,preview=font.preview;
+    return Boolean(previewId&&preview?.id===previewId&&preview.canWrite===true&&fontSessionReady()
+      &&font.image?.valid===true&&font.image.id&&preview.imageId===font.image.id
+      &&Number(preview.changedBytes)>0&&!state.fontRevokedPreviews.has(previewId));
+  }
+
+  function revokeFontReview() {
+    if(model.font.preview?.id)state.fontRevokedPreviews.add(model.font.preview.id);
+    state.fontConfirmedPreview=null;
+  }
+
+  function fontMetadata(items) {
+    const list=element('dl',{class:'font-metadata'});
+    for(const [label,value,code=false]of items)if(value!==undefined&&value!==null&&value!=='')list.append(
+      element('div',{},element('dt',{},label),element('dd',{},code?element('code',{},String(value)):String(value))));
+    return list;
+  }
+
+  function fontRanges(ranges,title='已确认的字库范围') {
+    if(!Array.isArray(ranges)||!ranges.length)return null;
+    return element('details',{class:'font-ranges'},element('summary',{},title),element('ul',{},...ranges.map(range=>element('li',{},
+      element('strong',{},range.label||'字库区域'),element('code',{},address(range.address)),element('span',{},formatByteCount(range.length))))));
+  }
+
+  function renderFonts() {
+    const font=model.font,backup=font.backup,image=font.image,preview=font.preview,result=font.result;
+    const fragment=document.createDocumentFragment(),blocked=state.busy||state.fontWritePending;
+    const canRead=model.connection.state==='connected'&&!model.connection.passwordRequired&&font.canRead===true;
+    const canPrepare=fontSessionReady()&&image?.valid===true;
+    const read=scope=>{
+      if(state.busy||state.fontWritePending||model.connection.state!=='connected'||model.connection.passwordRequired||model.font.canRead!==true||(scope==='file'&&model.font.image?.valid!==true))return;
+      revokeFontReview();renderView();return invoke('read-font',{scope});
+    };
+    const step=(number,title,description)=>element('div',{class:'font-step-heading'},element('span',{class:'font-step-number','aria-hidden':'true'},number),
+      element('div',{},element('h2',{},title),element('p',{},description)));
+    fragment.append(element('div',{class:'info-banner font-intro'},icon('font'),element('div',{},
+      element('strong',{},'UV-K10 Pro 字库工具'),element('p',{},'读取设备字库或导入本地文件即可开始，无需先载入信道表。导入只检查文件，写入需单独预览和确认。'))));
+    if(result?.message){
+      const tone=result.status==='error'?'error':['cancelled','warning'].includes(result.status)?'warning':'success';
+      fragment.append(element('section',{class:`info-banner font-result ${tone}`,role:tone==='error'?'alert':'status','aria-label':'字库操作结果'},
+        icon(tone==='success'?'check':tone==='error'?'alert':'info'),element('div',{},element('p',{},result.message),
+          result.recoveryAvailable?element('p',{class:'field-help'},'写前恢复包已保留。可先下载保管，重新连接后读取并核对字库状态。'):null)));
+    }
+
+    const readPanel=element('section',{class:'panel font-panel','aria-labelledby':'font-backup-title'});
+    const readHeading=step('01','读取并备份','备份当前文件涉及的范围，或读取完整可访问资源区。');
+    readHeading.querySelector('h2').id='font-backup-title';readPanel.append(readHeading);
+    if(backup){
+      readPanel.append(element('div',{class:'font-file-heading'},element('strong',{},backup.name||'设备资源备份'),pill(backup.currentSession?'本次连接读取':'此前读取的备份',backup.currentSession?'green':'outline')),
+        fontMetadata([['大小',formatByteCount(backup.bytes)],['读取时间',backup.time],['SHA-256',backup.sha256,true]]));
+      if(!backup.currentSession)readPanel.append(element('p',{class:'field-help'},'此备份仍可导出；准备向当前设备写入时，将重新读取并核对当前连接。'));
+    }else readPanel.append(element('div',{class:'font-empty'},icon('download'),element('p',{},'尚未读取资源备份。无需先有字库文件，即可备份完整可访问资源区；已有待写文件时，可仅备份文件涉及的范围。')));
+    readPanel.append(fontRanges(font.fullBackupRange?[font.fullBackupRange]:[],'完整可访问资源区范围'),fontRanges(font.ranges,'当前文件 / 备份范围'),
+      element('p',{class:'field-help'},'完整资源区含字库和显示资源，不等同于官方 .ZK 文件。BLE 大范围读取可能耗时较长，建议优先使用 USB；蓝牙连接仍可备份。'),
+      element('div',{class:'font-actions'},
+      button('备份完整资源区',()=>read('full'),{tone:'primary',iconName:'download',disabled:blocked||!canRead}),
+      button('备份待写文件范围',()=>read('file'),{iconName:'download',disabled:blocked||!canRead||image?.valid!==true}),
+      button('导出字库备份',()=>{if(!state.busy&&!state.fontWritePending&&model.font.backup)return invoke('export-font-backup');},{iconName:'file',disabled:blocked||!backup})),
+      element('p',{class:'field-help'},'待写文件范围按完整扇区备份，通常更快。导出 .k10font 备份包包含地址范围与 SHA-256，可在第 2 步重新导入。'),
+      !canRead?element('p',{class:'field-help'},font.reason||'连接并完成正常认证后可读取设备字库。'):null);
+
+    const imagePanel=element('section',{class:'panel font-panel','aria-labelledby':'font-image-title'});
+    const imageHeading=step('02','导入待写字库','选择官方 .ZK 字库或字库备份包，先检查格式、长度和内容。');
+    imageHeading.querySelector('h2').id='font-image-title';imagePanel.append(imageHeading);
+    const fileInput=element('input',{type:'file',accept:font.fileAccept||'',hidden:true,'aria-label':'选择字库文件',disabled:blocked});
+    fileInput.addEventListener('change',event=>{
+      const file=event.target.files?.[0];event.target.value='';if(!file||state.busy||state.fontWritePending)return;
+      revokeFontReview();renderView();void invoke('import-font',{file});
+    });
+    if(image){
+      imagePanel.append(element('div',{class:'font-file-heading'},element('strong',{},image.name||'待写字库文件'),pill(image.valid===true?'结构检查通过':'文件未通过检查',image.valid===true?'green':'outline')),
+        fontMetadata([['格式',image.format],['大小',formatByteCount(image.bytes)],['SHA-256',image.sha256,true]]));
+      if(Array.isArray(image.warnings)&&image.warnings.length)imagePanel.append(element('ul',{class:'font-warnings'},...image.warnings.map(message=>element('li',{},message))));
+    }else imagePanel.append(element('div',{class:'font-empty'},icon('file'),element('p',{},'尚未选择待写文件。导入只在本浏览器检查，不上传，也不会自动写入电台。')));
+    imagePanel.append(fileInput,element('div',{class:'font-actions'},button(image?'更换字库文件':'导入字库文件',()=>{if(!state.busy&&!state.fontWritePending)fileInput.click();},{iconName:'import',disabled:blocked})),
+      element('p',{class:'field-help'},font.fileAccept?`文件选择范围：${font.fileAccept}。内容仍需通过字库格式检查。`:'以文件内容校验结果为准；不能将 MCU 固件或信道备份当作字库写入。'));
+    fragment.append(element('div',{class:'font-source-grid'},readPanel,imagePanel));
+
+    const writePanel=element('section',{class:'panel font-panel font-write-panel','aria-labelledby':'font-write-title'});
+    const writeHeading=step('03','预览并写入','核对当前文件与目标区域，再确认提交这一次写入。');
+    writeHeading.querySelector('h2').id='font-write-title';writePanel.append(writeHeading,
+      element('div',{class:'font-prepare'},element('p',{class:'field-help'},'没有覆盖待写范围的本次连接备份时，预览会先读取文件涉及的完整扇区。提交写入前保存恢复包，并在写入后读回核对。'),
+        button('预览字库写入',()=>{if(!state.busy&&!state.fontWritePending&&fontSessionReady()&&model.font.image?.valid===true){revokeFontReview();renderView();return invoke('preview-font-write');}},{tone:'primary',iconName:'layers',disabled:blocked||!canPrepare})));
+    if(preview){
+      const previewId=preview.id,eligible=fontPreviewEligible(previewId);
+      writePanel.append(element('div',{class:'font-review-summary','aria-label':'字库写入摘要'},
+        element('div',{},element('span',{},'修改字节'),element('strong',{},formatByteCount(preview.changedBytes))),
+        element('div',{},element('span',{},'实际写入量'),element('strong',{},formatByteCount(preview.writeBytes))),
+        element('div',{},element('span',{},'涉及扇区'),element('strong',{},display(preview.sectorCount)))),
+        fontMetadata([['待写文件',image?.name],['文件 SHA-256',image?.sha256,true]]),fontRanges(preview.ranges,'本次写入目标范围'));
+      const revoked=state.fontRevokedPreviews.has(previewId),message=state.fontWritePending?'正在提交本次字库写入，请查看上方进度。':revoked?'本次字库预览已失效，请重新预览后再确认。':preview.reason||(!eligible?font.reason:'已准备本次设备与文件的写入预览。');
+      if(message)writePanel.append(element('div',{class:`info-banner${eligible?'':' warning'}`,'aria-label':'字库写入条件'},icon(eligible?'check':'info'),element('span',{},message)));
+      const checkbox=element('input',{id:'font-write-confirm',type:'checkbox',checked:eligible&&state.fontConfirmedPreview===previewId,disabled:blocked||!eligible});
+      const write=button('确认写入字库',async()=>{
+        syncFontReview();
+        if(state.busy||state.fontWritePending||!fontPreviewEligible(previewId)||state.fontConfirmedPreview!==previewId)return;
+        revokeFontReview();state.fontWritePending=true;renderView();
+        try{await invoke('write-font',{previewId,confirmed:true});}
+        finally{state.fontWritePending=false;renderView();}
+      },{tone:'primary',iconName:'upload',disabled:blocked||!eligible||state.fontConfirmedPreview!==previewId});
+      checkbox.addEventListener('change',()=>{
+        syncFontReview();
+        if(state.busy||state.fontWritePending||!fontPreviewEligible(previewId)){checkbox.checked=false;write.disabled=true;return;}
+        state.fontConfirmedPreview=checkbox.checked?previewId:null;write.disabled=!checkbox.checked;
+      });
+      writePanel.append(element('label',{class:'preview-confirm font-confirm',for:'font-write-confirm'},checkbox,
+        element('span',{},'已核对文件来源、当前电台为 UV-K10 Pro，且文件适用于此型号；已检查上述范围，确认本次写入并执行读回核对。')),
+        element('div',{class:'font-actions'},write),element('p',{class:'field-help'},'读写期间保持页面前台。取消或掉线后请重新读取核对；已保留的备份和恢复包仍可下载。'));
+    }else writePanel.append(element('p',{class:'font-preview-empty'},!image?'导入字库文件后，可准备本次写入预览。':!canPrepare?font.reason||'连接并完成正常认证后，可准备字库写入预览。':'文件已检查。点击“预览字库写入”读取当前状态并比较差异。'));
+    fragment.append(writePanel,element('section',{class:'font-recovery','aria-label':'字库写前恢复包'},element('div',{},element('strong',{},'写前恢复包'),
+      element('p',{},'单独保存字库操作前的数据。可在第 2 步导入恢复包并重新预览写入；下载只保存文件，不会自动回滚设备。')),
+      button('导出字库恢复包',()=>{if(!state.busy&&!state.fontWritePending&&model.font.result?.recoveryAvailable)return invoke('export-font-recovery');},{iconName:'download',disabled:blocked||!result?.recoveryAvailable})));
+    return fragment;
+  }
+
   function renderBackup() {
     const fragment=document.createDocumentFragment();
     if(!hasWorkspace()){fragment.append(element('section',{class:'panel'},emptyState({iconName:'folder',title:'保留一份可恢复的工作区',message:'先读取设备或导入二进制备份、工作区项目。CSV 会合并到已有工作区，在导入前保留原始数据。'})));return fragment;}
@@ -678,19 +817,20 @@ export function mountWorkbench({onAction} = {}) {
     const focused=host.contains(document.activeElement)&&document.activeElement?.dataset.preserveFocus ? document.activeElement : null;
     const focusId=focused?.id,start=focused?.selectionStart,end=focused?.selectionEnd;
     host.replaceChildren();
-    if(model.connection.state==='connected'&&model.connection.passwordRequired)host.append(element('div',{class:'info-banner warning'},icon('shield'),element('span',{},'设备要求密码认证。请使用上方“输入设备密码”完成正常认证，随后读取本次设备配置。密码不写入工作区或连接日志。')));
-    if(model.workspace?.mode==='demo')host.append(element('div',{class:'demo-banner'},element('span',{},element('strong',{},'演示工作区'), ' · 当前记录由合成数据生成，可体验编辑与差分，不代表任何实机读数。'),button('导入自己的备份',importFile,{tone:'quiet',small:true,disabled:state.busy})));
-    const views={channels:renderChannels,vfo:()=>renderRecords('vfo'),contacts:()=>renderRecords('contacts'),messages:()=>renderRecords('messages'),live:renderLive,si4732:()=>renderRadio('si4732'),bk1080:()=>renderRadio('bk1080'),settings:renderSettings,scans:renderScans,backup:renderBackup,logs:renderLogs};
+    if(model.connection.state==='connected'&&model.connection.passwordRequired)host.append(element('div',{class:'info-banner warning'},icon('shield'),element('span',{},`设备要求密码认证。请使用上方“输入设备密码”完成正常认证，随后读取本次设备${state.view==='fonts'?'字库':'配置'}。密码不写入工作区或连接日志。`)));
+    if(model.workspace?.mode==='demo'&&state.view!=='fonts')host.append(element('div',{class:'demo-banner'},element('span',{},element('strong',{},'演示工作区'), ' · 当前记录由合成数据生成，可体验编辑与差分，不代表任何实机读数。'),button('导入自己的备份',importFile,{tone:'quiet',small:true,disabled:state.busy})));
+    const views={channels:renderChannels,vfo:()=>renderRecords('vfo'),contacts:()=>renderRecords('contacts'),messages:()=>renderRecords('messages'),live:renderLive,si4732:()=>renderRadio('si4732'),bk1080:()=>renderRadio('bk1080'),settings:renderSettings,scans:renderScans,backup:renderBackup,fonts:renderFonts,logs:renderLogs};
     host.append(views[state.view]());
     if(focusId){const replacement=document.getElementById(focusId);replacement?.focus({preventScroll:true});if(replacement?.setSelectionRange&&start!=null)replacement.setSelectionRange(start,end);}
   }
 
   function render(update={}) {
-    model={...model,...update,workspace:{...model.workspace,...update.workspace},connection:{...model.connection,...update.connection},radio:{...model.radio,...update.radio},capabilities:{...model.capabilities,...update.capabilities}};
+    model={...model,...update,workspace:{...model.workspace,...update.workspace},connection:{...model.connection,...update.connection},radio:{...model.radio,...update.radio},capabilities:{...model.capabilities,...update.capabilities},font:{...model.font,...update.font}};
     // A partial workspace/connection update must not erase state such as the
     // target identity or writable gate. Callers normally provide full objects.
     model.workspace={mode:'empty',bytes:0,dirtyBytes:0,modifiedCount:0,...model.workspace};
     model.connection={state:'disconnected',writable:false,...model.connection};
+    syncFontReview();
     refreshWritePreview();
     if((model.connection.state!=='connected'||!model.connection.passwordRequired)&&byId('authentication-dialog').open)byId('authentication-dialog').close();
     for(const name of ['channels','vfos','contacts','messages','settingsGroups','scans','changes','logs'])if(!Array.isArray(model[name]))model[name]=[];

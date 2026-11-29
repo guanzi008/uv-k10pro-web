@@ -13,7 +13,10 @@ import { BAND_PLAN_COVERAGE, readVfoBandDefinition, readBandGroups, resolveActiv
   patchVfoBandInImage, patchGroupBandInImage, patchBandGroupInImage, patchBandSelection } from './core/band-codec.mjs';
 import { exportProject, importProject, importNor, exportNor, exportChannelsCsv, importChannelsCsv,
   exportCpsCsvFile, exportRadioCsv, importRadioCsv, decodeCsvFile, overlayConfiguration, MAX_FILE_BYTES } from './core/import-export.mjs';
-import { saveRecovery, latestRecovery } from './core/recovery.mjs';
+import { saveRecovery, latestRecovery, saveFontRecovery, latestFontRecovery } from './core/recovery.mjs';
+import { FONT_RESOURCE_RANGE, FONT_FILE_ACCEPT, MAX_FONT_FILE_BYTES, fontAccess,
+  importFontFile, fontReadLength, readFontSnapshot, isCurrentFontSnapshot, invalidateFontSnapshot,
+  serializeFontSnapshot, createFontWritePlan, executeFontWrite } from './core/font-resource.mjs';
 import { copyChannels, pasteChannels, moveChannels, sortChannels, batchPatchChannels, generateChannels } from './core/channel-tools.mjs';
 import { importCpsDat, exportCpsDat, inspectCpsDatExport } from './core/cps-project.mjs';
 import { prepareAprsMessage } from './core/aprs-frame.mjs';
@@ -25,7 +28,8 @@ import { ProgrammingSession, WebSerialTransport, WebUsbTransport, WebBluetoothTr
 const state = { workspace: null, session: null, sessionId: null, controller: null, transport: '',
   connectionState: 'disconnected', logs: [], plan: null, busy: false, view: 'channels', edit: null,
   connectionError: '', progress: null, recoveryProject: null, clipboard: null, bleDevice: null,
-  aprsPreview: null, liveEvents: [], lastLocationSync: null };
+  aprsPreview: null, liveEvents: [], lastLocationSync: null,
+  font: { backup: null, image: null, preview: null, result: null, recoverySnapshot: null, recoveryPersisted: false } };
 const ui = mountWorkbench({ onAction: action });
 const labels = { aprs_ptt: 'APRS PTT', aprs_tx_channel: 'APRS 发射信道索引', offset_direction: '频差方向',
   bandwidth: '带宽', step_index: '步进', scrambler: '扰频索引', power: '功率', busy_lockout: '繁忙禁发',
@@ -46,6 +50,7 @@ const features = [
   { name: '自定义频段 / 频段组', supported: true, detail: '按固件 144 B 定义及 272 B 组槽编辑；自动属性依据本次已读计划' },
   { name: '正常密码修改', supported: true, detail: '开机数字密码与编程密码独立提交；旧密码认证、回读和新密码验证' },
   { name: 'APRS 实时收发 / 位置同步', supported: true, detail: 'K8 AX.25 消息预览与单次发送、被动接收事件、一次性位置和 RTC 同步' },
+  { name: '字库 / 显示资源', supported: true, detail: '官方 .ZK 与 .k10font 备份包；独立范围备份、写前持久恢复包及完整扇区读回' },
   { name: 'NOAA SAME', supported: false, detail: '未进入已检查的 K8 活跃编程流程，不沿用其他机型的布局' },
 ];
 
@@ -86,6 +91,56 @@ function connectionModel() {
     writable: Boolean(connected && identity?.writeEnabled && trustedWorkspace && !state.workspace?.uncertain),
     passwordRequired: Boolean(identity && identity.passwordValid !== 0 && !identity.authenticated),
     reason, progress: state.progress };
+}
+
+function invalidateFontReview({ backup = false } = {}) {
+  state.font.preview = null;
+  if (backup && state.font.backup) invalidateFontSnapshot(state.font.backup);
+}
+function fontModel() {
+  const font = state.font, recoveryAvailable = Boolean(font.recoverySnapshot);
+  const memoryNote = recoveryAvailable && !font.recoveryPersisted
+    ? ' 恢复包目前仅在本页面内存中，请立即导出保管；刷新或关闭页面后不能保证保留。' : '';
+  return { ...fontAccess(state.session), fullBackupRange: FONT_RESOURCE_RANGE, fileAccept: FONT_FILE_ACCEPT,
+    ranges: font.image?.ranges ?? font.backup?.ranges ?? [],
+    backup: font.backup ? { ...font.backup, currentSession: isCurrentFontSnapshot(font.backup, state.session) } : null,
+    image: font.image, preview: font.preview,
+    result: font.result ? { ...font.result, message: font.result.message + memoryNote, recoveryAvailable } : recoveryAvailable
+      ? { status: 'warning', message: (font.recoveryPersisted ? '本浏览器保存了此前的字库写前恢复包，可导出保管或重新导入检查。' : '字库写前恢复包可导出。') + memoryNote, recoveryAvailable } : null };
+}
+function fontResult(status, message) { state.font.result = { status, message }; }
+let fontProgressOperation = '', fontProgressTime = 0;
+function fontProgress(value) {
+  const now = Date.now(), operation = value.operation ?? 'font-read';
+  // Full resource backups contain thousands of 128 B blocks. Keep the UI
+  // responsive without rebuilding the view for every device response.
+  if (operation === fontProgressOperation && value.completed < value.total && now - fontProgressTime < 100) return;
+  fontProgressOperation = operation; fontProgressTime = now;
+  const labels = { 'font-read': '读取资源区', 'write-preflight': '写前核对资源数据',
+    'write-sector-check': '核对即将写入的扇区', 'write-verified': '写入字库并逐扇区读回' };
+  progress(value.completed, value.total, labels[operation] ?? '核对资源数据');
+}
+async function currentFontSnapshot(session, length, signal) {
+  if (isCurrentFontSnapshot(state.font.backup, session, length)) return state.font.backup;
+  invalidateFontReview({ backup: true });
+  const snapshot = await readFontSnapshot(session, { length, signal, onProgress: fontProgress });
+  if (state.session !== session || !isCurrentFontSnapshot(snapshot, session, length)) {
+    invalidateFontSnapshot(snapshot);
+    throw new ProtocolError('读取完成前连接已变化，请重新连接并读取资源。', 'STALE_BASELINE');
+  }
+  state.font.backup = snapshot;
+  return snapshot;
+}
+async function loadFontRecovery() {
+  if (!globalThis.indexedDB) return;
+  try {
+    const record = await latestFontRecovery();
+    // A late startup lookup must never replace recovery from a newer write.
+    if (!state.font.recoverySnapshot && typeof record?.snapshot === 'string' && record.snapshot.length > 0 && record.snapshot.length <= MAX_FONT_FILE_BYTES) {
+      state.font.recoverySnapshot = record.snapshot; state.font.recoveryPersisted = true;
+      ui.render({ font: fontModel() });
+    }
+  } catch (error) { log(`暂未载入此前的字库恢复包：${error.message}`, 'warning'); }
 }
 
 function liveModel() {
@@ -130,6 +185,7 @@ function watchSession(session) {
   session.onStateChange(change => {
     if (state.session !== session || !['error', 'closed'].includes(change.state)) return;
     state.sessionId = null; state.plan = null; state.aprsPreview = null;
+    invalidateFontReview({ backup: true });
     if (change.state === 'error') {
       state.connectionState = change.error?.code === 'CANCELLED' ? 'disconnected' : 'error';
       state.connectionError = formatConnectionError(change.error, state.transport);
@@ -149,7 +205,7 @@ function render() {
       clipboardCount: state.clipboard?.records.length ?? 0,
       description: ws.mode === 'demo' ? '合成离线示例；不能作为工厂镜像或直接写入设备。' : ws.complete ? '完整 4 MiB 覆盖；未授予额外设备权限。' : '仅明确覆盖已读区；未读地址不会用空白数据冒充。' }
     : { id: 'empty', name: '尚未载入', mode: 'empty', bytes: 0, dirtyBytes: 0, modifiedCount: 0, complete: false },
-    connection: connectionModel(), live: liveModel(), channels: [], vfos: [], contacts: [], messages: [],
+    connection: connectionModel(), live: liveModel(), font: fontModel(), channels: [], vfos: [], contacts: [], messages: [],
     radio: { si4732: [], bk1080: [] }, settingsGroups: [], scans: [], changes: [], logs: state.logs.slice(),
     capabilities: { ...inspectBrowserCapabilities(),
       defaultBleProfile: DEFAULT_K8_BLE_PROFILE,
@@ -498,6 +554,80 @@ async function action(type, payload = {}) {
     if (state.busy && !['cancel', 'navigate', 'clear-log'].includes(type)) throw new Error('读写操作进行中，请先等待或取消。');
     switch (type) {
       case 'navigate': state.view = payload.view; return;
+      case 'import-font':
+        return await runBusy('检查本地字库文件', async signal => {
+          invalidateFontReview(); state.font.image = null; state.font.result = null; render();
+          const file = payload.file;
+          if (!(file instanceof File) || file.size < 1 || file.size > MAX_FONT_FILE_BYTES)
+            throw new ProtocolError('字库文件无效、为空或超过 12 MiB。', 'FONT_INVALID_FILE');
+          const contents = new Uint8Array(await file.arrayBuffer());
+          const image = await importFontFile(contents, file.name);
+          if (signal.aborted) throw new ProtocolError('本地字库文件检查已取消。', 'CANCELLED');
+          state.font.image = image;
+          fontResult('success', `已在本浏览器检查 ${image.name}，尚未写入设备。请核对文件来源与 UV-K10 Pro 型号后再预览。`);
+          log(`字库文件检查完成：${image.name}，${image.bytes.toLocaleString()} 字节；未上传、未写入设备。`, 'success');
+          for (const warning of image.warnings) log(warning, 'warning');
+        });
+      case 'read-font': {
+        const scope = payload.scope ?? 'full', session = needSession();
+        if (!['full', 'file'].includes(scope)) throw new ProtocolError('无效的资源备份范围。', 'FONT_RANGE');
+        const length = scope === 'file' ? fontReadLength(state.font.image) : FONT_RESOURCE_RANGE.length;
+        return await runBusy(scope === 'full' ? '备份完整可访问资源区' : '备份待写文件范围', async signal => {
+          invalidateFontReview({ backup: true }); state.font.result = null;
+          const snapshot = await currentFontSnapshot(session, length, signal);
+          const label = scope === 'full' ? '完整可访问资源区（含字库和显示资源）' : '待写文件涉及的完整资源扇区';
+          fontResult('success', `${label}读取完成：${snapshot.bytes.toLocaleString()} 字节，可导出 .k10font 备份包。`);
+          log(`${label}备份完成：${snapshot.bytes.toLocaleString()} 字节。没有修改普通信道工作区。`, 'success');
+        });
+      }
+      case 'export-font-backup': {
+        const snapshot = state.font.backup;
+        if (!snapshot) throw new ProtocolError('请先读取资源备份，再导出 .k10font 文件。', 'FONT_INVALID_SNAPSHOT');
+        download(filename('k10font'), await serializeFontSnapshot(snapshot), 'application/json');
+        log('已导出资源备份包，包含明确地址范围、原始数据和逐段 SHA-256。', 'success'); return;
+      }
+      case 'preview-font-write': {
+        invalidateFontReview();
+        const session = needSession(), image = state.font.image, access = fontAccess(session);
+        if (!access.canWrite) throw new ProtocolError(access.reason, 'FONT_ACCESS');
+        const length = fontReadLength(image);
+        return await runBusy('准备字库写入预览', async signal => {
+          state.font.result = null;
+          const snapshot = await currentFontSnapshot(session, length, signal);
+          if (signal.aborted) throw new ProtocolError('字库写入预览已取消。', 'CANCELLED');
+          const preview = createFontWritePlan(snapshot, image, session);
+          state.font.preview = preview;
+          fontResult(preview.canWrite ? 'success' : 'warning', preview.canWrite
+            ? `预览已准备：${preview.changedBytes.toLocaleString()} 字节变化，需重建 ${preview.sectorCount} 个完整扇区；尚未写入设备。`
+            : preview.reason);
+          log(preview.canWrite ? `已准备字库差异预览：实际写入 ${preview.writeBytes.toLocaleString()} 字节，等待本次确认。` : preview.reason);
+        });
+      }
+      case 'write-font': {
+        const session = needSession(), preview = state.font.preview;
+        if (payload.confirmed !== true || !preview || payload.previewId !== preview.id || !preview.canWrite
+          || preview.imageId !== state.font.image?.id || !fontAccess(session).canWrite)
+          throw new ProtocolError('没有可提交的本次字库预览，请重新预览并确认文件来源、型号与写入范围。', 'STALE_BASELINE');
+        return await runBusy('写入字库并读回核对', async signal => {
+          invalidateFontReview(); state.font.result = null;
+          const result = await executeFontWrite(session, preview, { signal, onProgress: fontProgress,
+            persistRecovery: async serialized => {
+              state.font.recoverySnapshot = serialized; state.font.recoveryPersisted = false;
+              await saveFontRecovery(serialized);
+              state.font.recoveryPersisted = true;
+              log('字库写前恢复包已提交到本浏览器恢复存储，接下来写入已审阅的资源扇区。');
+            } });
+          if (result.verified !== true) throw new ProtocolError('字库写入尚未完成读回验证，请重新读取核对当前设备状态。', 'VERIFY_MISMATCH');
+          const message = `字库写入已通过完整扇区读回核对：${result.writtenBytes.toLocaleString()} 字节。可按需要手动重启电台以重新加载资源。`;
+          fontResult('success', message); log(message, 'success');
+        });
+      }
+      case 'export-font-recovery': {
+        if (!state.font.recoverySnapshot) await loadFontRecovery();
+        if (!state.font.recoverySnapshot) throw new ProtocolError('本浏览器尚无可导出的字库写前恢复包。', 'FONT_INVALID_SNAPSHOT');
+        download(filename('recovery.k10font'), state.font.recoverySnapshot, 'application/json');
+        log('已导出字库写前恢复包；可在字库页重新导入、读取当前设备并预览恢复范围。', 'success'); return;
+      }
       case 'preview-aprs': {
         const input = aprsInput(payload.values), prepared = prepareAprsMessage(input);
         state.aprsPreview = { ...prepared, input, id: crypto.randomUUID(), sessionId: state.sessionId };
@@ -543,6 +673,7 @@ async function action(type, payload = {}) {
         for (const key of ['latitude', 'longitude', 'altitudeMeters']) if (typeof values[key] !== 'string' || !values[key].trim() || !Number.isFinite(Number(values[key])))
           throw new Error('纬度、经度和高度必须为明确的数值。');
         return await runBusy('同步一次位置与时间', async signal => {
+          invalidateFontReview({ backup: true });
           const result = await session.synchronizeLocation({ latitude: Number(values.latitude), longitude: Number(values.longitude),
             altitudeMeters: Number(values.altitudeMeters), signal });
           state.sessionId = crypto.randomUUID(); state.plan = null; state.aprsPreview = null;
@@ -593,6 +724,7 @@ async function action(type, payload = {}) {
         if (payload.modelConfirmed !== true || payload.selectedModel !== PROFILE.model) throw new Error('请先明确确认设备本体型号为 UV-K10 Pro。');
         if (state.session?.connected) throw new Error('请先断开当前连接。');
         return await runBusy('连接设备', async signal => {
+          invalidateFontReview({ backup: true });
           state.connectionState = 'connecting'; state.connectionError = ''; state.transport = payload.transport;
           state.session = null; state.sessionId = null; state.plan = null; state.aprsPreview = null; render();
           const Transport = { serial: WebSerialTransport, usb: WebUsbTransport, ble: WebBluetoothTransport }[payload.transport];
@@ -629,6 +761,7 @@ async function action(type, payload = {}) {
       case 'authenticate':
         return await runBusy('验证设备密码', async signal => {
           const session = needSession();
+          invalidateFontReview({ backup: true });
           try {
             const identity = await session.authenticate({ password: payload.password, signal });
             payload.password = '';
@@ -649,6 +782,7 @@ async function action(type, payload = {}) {
         return await runBusy('提交设备密码变更', async signal => {
           const session = needSession(), ws = needWorkspace();
           if (!connectionModel().writable) throw new Error('请先完成认证并读取本次设备配置。');
+          invalidateFontReview({ backup: true });
           try {
             let result;
             if (payload.kind === 'startup') {
@@ -672,6 +806,7 @@ async function action(type, payload = {}) {
       case 'disconnect':
         return await runBusy('断开设备连接', async () => {
           const session = state.session;
+          invalidateFontReview({ backup: true });
           await session?.close();
           if (state.session === session) {
             state.session = null; state.sessionId = null; state.connectionState = 'disconnected'; state.connectionError = '';
@@ -683,6 +818,7 @@ async function action(type, payload = {}) {
         const session = needSession();
         if (!await replaceAllowed()) return false;
         return await runBusy('读取设备配置', async signal => {
+          invalidateFontReview();
           const data = new Uint8Array(PROFILE.capacity).fill(255); const coverage = []; let completed = 0;
           for (const region of READ_REGIONS) {
             const block = await session.readMemory(region.address, region.length, { signal,
@@ -707,6 +843,7 @@ async function action(type, payload = {}) {
         const ws = needWorkspace(), session = needSession(), plan = state.plan;
         if (!plan || !plan.bytes || !connectionModel().writable) throw new Error('没有可执行的、已审阅的本次会话写入计划。');
         return await runBusy('写入并回读验证', async signal => {
+          invalidateFontReview();
           // Serialize and commit the complete baseline + edits before touching hardware.
           state.recoveryProject = await exportProject(ws); await saveRecovery(state.recoveryProject);
           const result = await executeWritePlan(ws, session, state.sessionId, plan, { signal,
@@ -718,6 +855,7 @@ async function action(type, payload = {}) {
       }
       case 'reboot':
         if (!await ui.confirm({ title: '重启设备以重新加载配置？', message: '将发送官方 PC 使用的重启命令并关闭连接。命令没有应答，不能以发送成功代替实机重启确认。', confirmLabel: '发送重启命令' })) return false;
+        invalidateFontReview({ backup: true });
         await needSession().reboot(); state.session = null; state.sessionId = null; state.connectionState = 'disconnected';
         log('已发送重启命令并关闭会话；请观察设备是否重新启动。', 'info'); render(); return;
       case 'restore-recovery': {
@@ -727,6 +865,7 @@ async function action(type, payload = {}) {
         log('已载入写前快照，包含原始基线和待写修改。作为离线项目打开，不自动回滚设备。', 'warning'); render(); return;
       }
       case 'import': {
+        invalidateFontReview();
         const file = payload.file; if (!(file instanceof File) || file.size > MAX_FILE_BYTES) throw new Error('文件无效或超过 24 MiB。');
         const content = new Uint8Array(await file.arrayBuffer());
         if (/\.csv$/i.test(file.name)) {
@@ -878,9 +1017,26 @@ async function action(type, payload = {}) {
       default: throw new Error(`未实现的操作：${type}`);
     }
   } catch (error) {
+    const fontAction = ['import-font', 'read-font', 'export-font-backup', 'preview-font-write', 'write-font', 'export-font-recovery'].includes(type);
     const connectionAction = ['connect', 'discover-ble', 'read', 'write', 'send-aprs', 'sync-location'].includes(type);
     const cancelled = error.code === 'CANCELLED' || error.name === 'AbortError';
-    const message = connectionAction ? formatConnectionError(error, type === 'discover-ble' ? 'ble' : state.transport) : error.message;
+    const fontDeviceAction = ['read-font', 'preview-font-write', 'write-font'].includes(type);
+    const fontErrors = { STALE_BASELINE: '设备资源与本次读取基线不一致，或连接与认证状态已变化；请重新读取资源并生成写入预览。',
+      VERIFY_MISMATCH: '资源写入后的读回数据不一致，未能确认本次写入；请重新读取并核对设备资源。',
+      ACCESS_CHANGED: '设备返回的数据或访问状态发生变化；请重新连接、完成正常认证并读取资源。' };
+    const detail = fontAction && cancelled ? '字库操作已取消。已有备份仍可导出；继续写入前请重新预览并核对设备状态。'
+      : fontDeviceAction && fontErrors[error.code] ? fontErrors[error.code]
+      : connectionAction || fontDeviceAction ? formatConnectionError(error, type === 'discover-ble' ? 'ble' : state.transport) : error.message;
+    const message = detail + (fontAction && error.mayHaveModifiedDevice
+      ? ' 设备可能已有部分资源改变；请导出恢复包，重新连接读取后核对或恢复。' : '');
+    if (fontAction) {
+      if (['import-font', 'read-font', 'preview-font-write', 'write-font'].includes(type)) invalidateFontReview();
+      fontResult(cancelled ? 'cancelled' : 'error', message);
+      if (fontDeviceAction && state.session && !state.session.connected) {
+        state.connectionError = message; state.connectionState = cancelled ? 'disconnected' : 'error';
+      }
+      render();
+    }
     if (['connect', 'read', 'write', 'send-aprs', 'sync-location'].includes(type)) {
       state.connectionError = message;
       if (type === 'connect' || (state.session && !state.session.connected)) state.connectionState = cancelled ? 'disconnected' : 'error';
@@ -896,8 +1052,9 @@ async function action(type, payload = {}) {
 }
 
 window.addEventListener('beforeunload', event => {
-  if (state.busy || state.workspace?.dirtyBytes()) { event.preventDefault(); event.returnValue = ''; }
+  if (state.busy || state.workspace?.dirtyBytes() || (state.font.recoverySnapshot && !state.font.recoveryPersisted)) { event.preventDefault(); event.returnValue = ''; }
 });
 log('工作台已就绪。默认未连接、无设备数据；所有导入与编辑均在本浏览器执行。');
 if (!globalThis.isSecureContext) log('当前不是安全上下文：离线编辑可用，设备 API 需要 HTTPS 或本机 localhost。', 'warning');
 render();
+void loadFontRecovery();

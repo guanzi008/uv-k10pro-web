@@ -1,6 +1,6 @@
 # Validation record · 2026-11-29
 
-This record describes evidence for the `0.3.0` Web workbench. It does
+This record describes evidence for the `0.4.0` Web workbench. It does
 not claim that a physical UV-K10 Pro has been connected or that the complete
 official firmware boots in a board emulator.
 
@@ -15,12 +15,13 @@ npm run check
 npm run build
 ```
 
-Result before publication: **215 tests passed, 0 failed, 0 cancelled, 0 skipped**.
-Syntax, local-import and distribution checks passed for 95 files; the static
-build and `git diff --check` also passed. The previous `0.2.0` baseline passed
-179 tests. The current release adds
-browser capability, transport lifecycle, application connection and mobile
-dialog regressions, as well as CPS language/encoding and VFO export cases.
+Result before publication: **289 tests passed, 0 failed, 0 cancelled, 0 skipped**.
+Syntax, local-import and distribution checks passed for 108 source files; the static
+build and `git diff --check` also passed. The previous `0.3.0` baseline passed
+215 tests (`0.2.0`: 179). This release adds 74 font/resource, protocol-preflight,
+storage-migration, UI and real-controller regression cases, including sparse
+restoration and interrupted-write recovery. All browser/device peers in these
+automated tests are synthetic.
 CI repeats the commands above on the submitted commit; its result is available from the
 [repository Actions page](https://github.com/guanzi008/uv-k10pro-web/actions).
 
@@ -46,6 +47,10 @@ CI repeats the commands above on the submitted commit; its result is available f
 | Android connection UI | Official K8 preset, synchronous user-gesture submission, collapsed advanced fields, discovery locks/cancellation, actual characteristic properties and single-dialog device reuse |
 | Application connection regression | Real application DOM with a synthetic chooser/protocol peer; no HELLO after a cancelled chooser, all configuration read ranges, immediate revocation of an open write preview on idle disconnect, local edits retained and a fresh read required after reconnect |
 | CPS compatibility additions | English/Chinese headers and enums, independent UTF-8/GB2312 bytes, rejection of ambiguous/unrepresentable text and unknown offset direction, all 14 VFO modulation-conflict reports without changing source bytes |
+| Font/resource files | Raw ZK padding, recognizable wrong-file rejection, bounded whole-sector K10FONT ranges, canonical Base64 and SHA-256, independent live-session/generation binding, opaque snapshots/plans and the full readable-window endpoint |
+| Font write/recovery | Full-sector tail preservation, preflight baseline checks, immediate per-sector freshness checks, durable recovery before first WRITE, sparse restore with unchanged gaps and a cancelled first block restored through a newly imported recovery file and fresh framed session |
+| IndexedDB migration | Upgrade from v1 while retaining configuration snapshots, independent five/three-record retention, transaction completion before writes, blocked upgrades and missing storage |
+| Font UI/application | Standalone operation without a channel workspace, import/backup/preview/write/export controls, exact-preview confirmation, disconnect/reconnect invalidation, actual app with synthetic memory plus IndexedDB, persistent-store failure causing zero WRITE and offline recovery export |
 
 The DOM regression exposed and fixed a real bug where `selected="false"` still
 selected an option. The test now checks that editing a channel name preserves
@@ -65,6 +70,8 @@ loaded band plan and verifies the resulting attribute is band 5.
 | Location HELLO, APRS TX gate/FCS and RX notification behavior | 24 cases passed | [live-replay.json](evidence/live-replay.json), [live functions](live-functions.md) |
 | APK ARM64 CRC arithmetic and CRC/FFFF decision branches | 10 CRC vectors and 30 decoding branch cases passed | [ble-crc-replay.json](evidence/ble-crc-replay.json); function/block emulation, not full App execution |
 | APK64/68 model-specific BLE profile and native CPS DAT | Static call/data flow and actual IL assertions | [ble-aot-profile.json](evidence/ble-aot-profile.json), [cps-dat.json](evidence/cps-dat.json) |
+| CPS ZK resource path | Exact-EXE IL assertions passed; 1,316 method bodies inspected | [font-cps.json](evidence/font-cps.json), [CPS font evidence](font-cps-evidence.md); static inspection, not execution of the vendor application |
+| Font/glyph consumers and high-region NOR behavior | 24 actual-instruction cases passed | [font-firmware.json](evidence/font-firmware.json), [firmware font evidence](font-firmware-evidence.md); synthetic NOR and explicit hardware/UI hooks |
 
 The reference firmware SHA-256 is
 `061759672cc69a1b00420ce6fae67b0756d3db111f8fa4329cadc940dcd17f17`.
@@ -84,6 +91,13 @@ are recorded in the protocol/band/radio documents.
 No physical serial/USB/BLE transfer, flash cycle, RF reception/transmission,
 audio path or LCD panel result has been measured in this turn. Browser adapter
 tests use fake APIs; the stock experiments do not model an entire board.
+
+The user reports the existing basic Web functions are usable. That report does
+not establish physical acceptance of the newly added font/resource flow. No
+correct-model official complete ZK payload was available in the retrieved
+attachments; its exact package length and real on-screen result remain unknown.
+The full resource snapshot is the verified accessible window
+`[0x50000, 0x1FF000)`, not an inferred official partition length.
 
 JSDOM validates events and DOM behavior, not pixel rendering or browser device
 permission UI. Browser review uses the public HTTPS GitHub Pages site rather

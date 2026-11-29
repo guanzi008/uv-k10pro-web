@@ -1,6 +1,6 @@
 {
   "name": "uv-k10pro-web",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "Model-scoped UV-K10 Pro / K8 browser programming workbench",
@@ -16,6 +16,7 @@
     "check": "node scripts/check.mjs"
   },
   "devDependencies": {
+    "fake-indexeddb": "6.2.8",
     "jsdom": "26.1.0"
   }
 }

@@ -321,11 +321,14 @@ export class ProgrammingSession {
   }
   writeMemory(address, value, options = {}) {
     const data = bytes(value).slice(); interval(address, data.length);
+    const expected = options.expectedOriginal == null ? null : bytes(options.expectedOriginal).slice();
+    if (expected && expected.length !== data.length)
+      throw new ProtocolError('Expected baseline must cover the complete requested write', 'INVALID_ARGUMENT');
     return this._enqueue(async () => {
       throwIfAborted(options.signal); this._requireWriteAccess();
       if (overlap(address, data.length, 0x17000, 0x2000))
         throw new ProtocolError('Credential/protected blocks 0x17000..0x18fff need their independently validated normal write flow', 'PROTECTED_REGION_UNSUPPORTED');
-      const { signal, onProgress, onBackup } = options;
+      const { signal, onProgress, onBackup, onPrepared } = options;
       const probe = await this._accessProbe(address, data.length, signal), plans = [], backups = [];
       let cursor = address;
       // Read every required backup before the first write. Unknown areas are never synthesized.
@@ -333,9 +336,14 @@ export class ProgrammingSession {
         const high = cursor >= STREAMING_UPDATE_START;
         const base = high ? Math.floor(cursor / SECTOR_SIZE) * SECTOR_SIZE : cursor;
         const end = high ? base + SECTOR_SIZE : Math.min(address + data.length, STREAMING_UPDATE_START);
-        const original = await this._readMemory(base, end - base, { signal });
+        const original = await this._readMemory(base, end - base, { signal, onProgress: p => onProgress?.({
+          operation: 'write-preflight', address: p.address,
+          completed: Math.min(data.length, Math.max(0, base + p.completed - address)), total: data.length }) });
         const desired = original.slice(), startInInput = Math.max(base, address) - address;
         const endInInput = Math.min(end, address + data.length) - address;
+        const startInSector = address + startInInput - base;
+        if (expected && !same(original.subarray(startInSector, startInSector + endInInput - startInInput), expected.subarray(startInInput, endInInput)))
+          throw new ProtocolError('Device data changed since the reviewed baseline; no write was started', 'STALE_BASELINE', { address: address + startInInput });
         desired.set(data.subarray(startInInput, endInInput), address + startInInput - base);
         if (!same(original, desired)) {
           const backup = { address: base, data: original.slice(), kind: high ? 'sector' : 'range' };
@@ -344,11 +352,23 @@ export class ProgrammingSession {
         cursor = end;
       }
       await this._checkProbe(probe, signal);
+      // Resource uploads need one durable recovery transaction for every
+      // affected sector before the first erase/write. Never expose plan buffers.
+      await onPrepared?.({ address, length: data.length,
+        backups: backups.map(backup => ({ ...backup, data: backup.data.slice() })),
+        writeBytes: plans.reduce((sum, plan) => sum + plan.desired.length, 0) });
       for (const backup of backups) { throwIfAborted(signal); await onBackup?.({ ...backup, data: backup.data.slice() }); }
       await this._checkProbe(probe, signal);
       let modified = false, writtenBytes = 0;
       try {
         for (const plan of plans) {
+          if (plan.high) {
+            // Persistence callbacks and earlier sectors can take time. Check
+            // the complete sector again before rewriting any of its neighbors.
+            const current = await this._readMemory(plan.address, SECTOR_SIZE, { signal });
+            if (!same(current, plan.original))
+              throw new ProtocolError('Resource sector changed after preflight; stopped before rewriting this sector', 'STALE_BASELINE', { address: plan.address });
+          }
           for (let done = 0; done < plan.desired.length;) {
             throwIfAborted(signal);
             const target = plan.address + done;

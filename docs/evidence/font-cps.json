@@ -1,0 +1,152 @@
+{
+  "schema_version": 1,
+  "kind": "static-CPS-resource-write-path-check",
+  "target_model": "UV-K10 Pro / K8",
+  "assembly_sha256": "79c9b3429187f7fca13cc8971d0e5fd46184f078127f149f333a267b99815132",
+  "assembly_length": 910336,
+  "vendor_code_executed": false,
+  "method_namespace_note": "K7 is the namespace in this exact UV-K10 Pro assembly, not evidence of cross-model compatibility.",
+  "methods": [
+    {
+      "role": "resource-file-dialog",
+      "token": "0x06000494",
+      "rva": "0x00076664"
+    },
+    {
+      "role": "resource-update-button",
+      "token": "0x06000498",
+      "rva": "0x00076a20"
+    },
+    {
+      "role": "progress-worker-dispatch",
+      "token": "0x060004e2",
+      "rva": "0x0007e5bc"
+    },
+    {
+      "role": "read-resource-file-and-send",
+      "token": "0x060004ea",
+      "rva": "0x0007f5dc"
+    },
+    {
+      "role": "resource-stream-write",
+      "token": "0x060004ec",
+      "rva": "0x0007f830"
+    },
+    {
+      "role": "batch-write-dispatch",
+      "token": "0x060004a3",
+      "rva": "0x000775f0"
+    },
+    {
+      "role": "batch-resource-stream-write",
+      "token": "0x060004a1",
+      "rva": "0x00077434"
+    },
+    {
+      "role": "ordinary-write-request",
+      "token": "0x060002c2",
+      "rva": "0x0004a298"
+    },
+    {
+      "role": "ordinary-read-request",
+      "token": "0x060002bd",
+      "rva": "0x00049e88"
+    }
+  ],
+  "resource_file": {
+    "extension": ".ZK",
+    "ui_label": "资源文件",
+    "file_bytes_are_payload": true,
+    "base_address": "0x00050000",
+    "header_or_trailer_removed_by_CPS": false,
+    "fixed_length_checked_by_CPS": false,
+    "file_checksum_checked_by_CPS": false,
+    "raw_payload_length": null,
+    "official_payload_sha256": null,
+    "official_partition_end_exclusive": null,
+    "unknowns": "No official .ZK payload obtained; actual file header contents, package size, final padding and partition end remain unverified."
+  },
+  "single_device_write": {
+    "block_bytes": 128,
+    "padding": "zero to ceil(file_length / 128) * 128",
+    "link_argument": 5,
+    "model_version_equality_checked": true,
+    "write_command": "0x02c5",
+    "ack_command": "0x02c6",
+    "declared_length": 12,
+    "data_slot_bytes": 128,
+    "advance_flag": 0,
+    "reserved_flag": 0,
+    "resource_specific_erase_request": false,
+    "memory_readback": false,
+    "post_download_delay_ms": 1000,
+    "post_download_reboot": true,
+    "reboot_note": "Resource calls Reboot after downloadFile returns, before displaying its success/failure result."
+  },
+  "read_support": {
+    "generic_read_command": "0x02c3",
+    "resource_backup_UI_proven": false,
+    "inspected_IL_method_count": 1316,
+    "methods_with_literal_0x50000": [
+      "0x060004a3",
+      "0x060004ea"
+    ],
+    "scope": "The identified resource paths write external files. No resource-specific backup path or fixed resource end was established by this inspection."
+  },
+  "limitations": [
+    "Static IL analysis, not execution in official CPS or validation on a physical radio.",
+    "The .ZK extension and raw byte stream do not authenticate the model or payload.",
+    "An accessible flash backup range must not be mislabeled as the exact official font package size.",
+    "Firmware high-address sector semantics are documented separately; no erase-mode bit is introduced by this CPS resource path."
+  ],
+  "android_asset_inspection": {
+    "apk_sha256": "b12adceddfe49c7df04eab3b8b6dbc336d7a6eb32a0df62bc75b7e978559d048",
+    "apk_length": 30842842,
+    "k8_asset_sha256": "5df044c86a2a2eee8fd4b709bf47c1a6cfeb030b30d23c3010b09f19593dfc5f",
+    "device_model": "K8",
+    "product_name": "UV-K10 Pro",
+    "zk_assets": [],
+    "resource_or_font_root_group": false,
+    "scope": "APK asset inventory and exact K8 configuration only. This negative asset result is not a proof that every compiled AOT path lacks a resource updater. Flutter UI font files are not radio NOR fonts."
+  },
+  "official_download_listing": {
+    "url": "https://cms.qsfj.com/api/entries/files?filter[products]=11145&fl-language=zh",
+    "retrieved_date_utc": "2026-11-29",
+    "snapshot_sha256": "f18aa205db2fcc9bac88db22f834d4f829d3aa5d7a5167e7cd2c2a608318eb79",
+    "product_entry": "11145",
+    "entries": [
+      {
+        "id": "11434",
+        "title": "UV-K10 Pro English Firmware",
+        "url": "https://www.dropbox.com/scl/fi/t3hjej7ao9rpv661o8v7h/K10PRO_ENG_v8.02.16_publish.bin?rlkey=3r9820ejabye5svswno24f2o0&st=bwzucjio&dl=1"
+      },
+      {
+        "id": "11411",
+        "title": "UV-K10 Pro 中文固件",
+        "url": "https://pan.baidu.com/s/1WIgStXHA-SUQ9tuyC-dFEQ?pwd=5n88"
+      },
+      {
+        "id": "11398",
+        "title": "QUANSHENG Android Bluetooth APP APK",
+        "url": "https://www.dropbox.com/scl/fi/4ystlxyaj0dbczqpkd9vh/QUANSHENG-1.1.0-64.apk.1.1.1.1.1.apk.1.1.1.1.1_tmp.apk.1.1.1.1.1_tmp?rlkey=ulbxmu0sk819lpwrg36qfosob&st=l83hmfqz&dl=1"
+      },
+      {
+        "id": "11390",
+        "title": "UV-K10 Pro CPS/Programming Software",
+        "url": "https://www.dropbox.com/scl/fi/1frpm6vbrw0qgf78fr8f2/UV-K10-Pro-0.56.rar?rlkey=qp4ofvnod4goj48wr0lndyzvf&st=gok65ca9&dl=1"
+      },
+      {
+        "id": "11237",
+        "title": "UV-K10 Pro写频软件1.2.0-12",
+        "url": "https://pan.baidu.com/s/1fsxrTevmtdMWCZP3JVFW8g?pwd=aew8"
+      },
+      {
+        "id": "11234",
+        "title": "UV-K10 Pro安卓蓝牙APP软件1.1.0-68",
+        "url": "https://pan.baidu.com/s/1ZY4BcJ3Oh1NO5HUNdSWYvQ?pwd=5qfd"
+      }
+    ],
+    "separate_ZK_entry_observed": false,
+    "scope": "Six product-linked entries in this snapshot. Contents of Chinese Baidu bundles were not accessible and are not claimed to have been inspected."
+  }
+}
