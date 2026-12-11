@@ -121,12 +121,16 @@ export class WebSerialTransport {
       await Promise.allSettled([record.reader?.cancel(), record.writer?.abort()]);
       try { record.reader?.releaseLock(); } catch { /* Browser may release on removal. */ }
       try { record.writer?.releaseLock(); } catch { /* Browser may release on removal. */ }
-      if (record.canCleanNative()) await this.port.close();
+      if (record.canCleanNative()) {
+        if (record.signaled) await this.port.setSignals({requestToSend: false, dataTerminalReady: false}).catch(() => {});
+        await this.port.close();
+      }
     }, () => { if (this.scope === scope) this.opened = false; });
     this.scope = scope;
     try {
       await scope.wait(() => this.port.open({ baudRate: this.baudRate, dataBits: 8, stopBits: 1, parity: 'none', flowControl: 'none', bufferSize: 4096 }), { cleanLate: true });
-      await scope.wait(() => this.port.setSignals({ requestToSend: false, dataTerminalReady: false }));
+      await scope.wait(() => this.port.setSignals({ requestToSend: false, dataTerminalReady: true }));
+      scope.signaled = true;
       scope.reader = this.port.readable.getReader(); scope.writer = this.port.writable.getWriter();
       scope.finishOpening(); this.reader = scope.reader; this.writer = scope.writer; this.opened = true;
       return this;
@@ -190,8 +194,8 @@ export class WebUsbTransport {
       }
       const line = new Uint8Array(7); new DataView(line.buffer).setUint32(0, this.baudRate, true); line[6] = 8;
       usbResult(await scope.wait(() => d.controlTransferOut({ requestType: 'class', recipient: 'interface', request: 0x20, value: 0, index: 0 }, line)), 'SET_LINE_CODING', 7);
-      // DTR/RTS are false, matching CPS SerialPort defaults; not a modem-reset pulse.
-      usbResult(await scope.wait(() => d.controlTransferOut({ requestType: 'class', recipient: 'interface', request: 0x22, value: 0, index: 0 })), 'SET_CONTROL_LINE_STATE');
+      // Assert DTR for older K10 custom builds while leaving RTS low.
+      usbResult(await scope.wait(() => d.controlTransferOut({ requestType: 'class', recipient: 'interface', request: 0x22, value: 1, index: 0 })), 'SET_CONTROL_LINE_STATE');
       scope.finishOpening(); this.opened = true;
       return this;
     } catch (error) { scope.close(error); throw error; }

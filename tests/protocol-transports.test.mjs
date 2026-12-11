@@ -13,12 +13,14 @@ test('Web Serial opens stock settings, transfers arbitrary binary chunks, and re
   };
   const transport = await WebSerialTransport.request({ serial: { async requestPort() { return port; } } });
   assert.equal(calls[0][1].baudRate, 38400); assert.equal(calls[0][1].flowControl, 'none');
+  assert.deepEqual(calls[1], ['signals', { requestToSend: false, dataTerminalReady: true }]);
   incoming.enqueue(Uint8Array.of(0, 255, 171)); assert.deepEqual(await transport.read(), Uint8Array.of(0, 255, 171));
   await transport.write(Uint8Array.of(205, 0)); assert.deepEqual(written, [Uint8Array.of(205, 0)]);
   const pendingRead = transport.read(); await transport.close(); assert.equal(transport.opened, false);
   assert.equal(await pendingRead, null);
   // Logical close is immediate; stream lock release and native close finish in the background.
   await new Promise(resolve => setImmediate(resolve)); assert.equal(calls.at(-1)[0], 'close');
+  assert.deepEqual(calls.at(-2), ['signals', { requestToSend: false, dataTerminalReady: false }]);
 });
 
 test('WebUSB validates CDC descriptors and uses numeric endpoint plus exact CDC line coding', async () => {
@@ -41,6 +43,7 @@ test('WebUSB validates CDC descriptors and uses numeric endpoint plus exact CDC 
   const transport = await WebUsbTransport.request({ usb: { async requestDevice({ filters }) { assert.deepEqual(filters, [{ vendorId: 0x36b7, productId: 1 }]); return device; } } });
   const coding = calls.find(row => row[0] === 'control' && row[1].request === 0x20);
   assert.deepEqual(coding[2], Uint8Array.of(0, 150, 0, 0, 0, 0, 8)); assert.equal(coding[1].index, 0);
+  assert.equal(calls.find(row => row[0] === 'control' && row[1].request === 0x22)[1].value, 1);
   assert.deepEqual(await transport.read(), Uint8Array.of(9, 8)); await transport.write(Uint8Array.of(5, 6));
   assert.deepEqual(calls.find(row => row[0] === 'in'), ['in', 1, 64]); assert.equal(calls.find(row => row[0] === 'out')[1], 2);
   device.transferOut = async () => ({ status: 'ok', bytesWritten: 1 });
