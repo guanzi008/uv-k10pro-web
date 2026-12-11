@@ -7,6 +7,7 @@ import { LIVE_COMMAND, APRS_SEND_TIMEOUT_MS, buildLocationSync, buildAprsSend,
   parseAprsSendReply, parseAprsReceive } from './live-codec.mjs';
 
 export const SUPPORTED_DEVICE = Object.freeze({ model: 'UV-K10 Pro', firmware: '8.02.16', paramsVersion: 0 });
+const K10_APPS_FIRMWARE = '8.01.F4HWN';
 const same = (a, b) => a.length === b.length && a.every((n, i) => n === b[i]);
 const overlap = (a, n, b, m) => a < b + m && b < a + n;
 const abortError = () => new ProtocolError('Operation cancelled; reconnect before continuing', 'CANCELLED');
@@ -38,6 +39,10 @@ export class ProgrammingSession {
   }
   get connected() { return this.state === 'connected'; }
   get writeEnabled() { return Boolean(this.connected && this.identity?.writeEnabled); }
+  get aprsEnabled() {
+    return this.writeEnabled || Boolean(this.connected && this.identity?.k10Apps &&
+      this.identity.passwordValid === 0 && this.profile.lengthConvention === 'cps-0.56');
+  }
   onStateChange(listener) {
     if (typeof listener !== 'function') throw new TypeError('State listener must be a function');
     this.stateListeners.add(listener); return () => this.stateListeners.delete(listener);
@@ -125,7 +130,9 @@ export class ProgrammingSession {
         resolve: value => { if (!settled) { settled = true; clean(); resolve(value); } },
         reject: error => { if (!settled) { settled = true; clean(); reject(error); } } };
       const cancel = () => this._fault(abortError());
-      const timer = setTimeout(() => this._fault(new ProtocolError('No valid device reply before timeout; operation outcome may be uncertain', 'TIMEOUT')), timeoutMs);
+      const command = new DataView(body.buffer, body.byteOffset, 2).getUint16(0, true);
+      const label = command === LIVE_COMMAND.APRS_SEND ? 'APRS 发送' : `命令 0x${command.toString(16).padStart(4, '0')}`;
+      const timer = setTimeout(() => this._fault(new ProtocolError(`${label}超时，设备未确认操作结果`, 'TIMEOUT', { command })), timeoutMs);
       this.pending = pending; signal?.addEventListener('abort', cancel, { once: true }); this.diagnostics.requests++;
       // Do not await a potentially stalled browser write before applying the timeout.
       Promise.resolve().then(() => {
@@ -156,9 +163,11 @@ export class ProgrammingSession {
     const versionMatched = this.options.selectedModel === SUPPORTED_DEVICE.model &&
       found.firmware === SUPPORTED_DEVICE.firmware && found.paramsVersion === SUPPORTED_DEVICE.paramsVersion &&
       found.firmware === this.options.expectedFirmware && found.paramsVersion === this.options.expectedParamsVersion;
+    const k10Apps = this.options.selectedModel === SUPPORTED_DEVICE.model &&
+      found.firmware === K10_APPS_FIRMWARE && found.paramsVersion === SUPPORTED_DEVICE.paramsVersion;
     this.challenge = found.challenge.slice(); this.authenticated = false; this.baselineGeneration++;
     this.identity = Object.freeze({ ...found, selectedModel: this.options.selectedModel,
-      modelReportedByDevice: null, versionMatched, writeEnabled: versionMatched && found.passwordValid === 0,
+      modelReportedByDevice: null, versionMatched, k10Apps, writeEnabled: versionMatched && found.passwordValid === 0,
       authenticated: false, authenticationSupported: versionMatched && Boolean(globalThis.crypto?.subtle),
       hardwareVerified: false, rtcSynchronizedTo: utcSeconds, baselineGeneration: this.baselineGeneration,
       note: 'HELLO has no unique product identifier; physical model selection remains necessary.' });
@@ -168,7 +177,8 @@ export class ProgrammingSession {
   synchronizeLocation({ latitude, longitude, altitudeMeters = 0,
     utcSeconds = Math.floor(Date.now() / 1000), signal } = {}) {
     return this._enqueue(async () => {
-      throwIfAborted(signal); this._requireWriteAccess();
+      throwIfAborted(signal); this._requireReadAccess();
+      if (!this.aprsEnabled) throw new ProtocolError('当前连接不支持位置同步', 'UNKNOWN_DEVICE');
       const body = buildLocationSync(this.sessionToken, { utcSeconds, latitude, longitude, altitudeMeters });
       this.authenticated = false;
       this.identity = Object.freeze({ ...this.identity, authenticated: false, writeEnabled: false });
@@ -182,7 +192,8 @@ export class ProgrammingSession {
   sendAprs(packet, { signal } = {}) {
     const body = buildAprsSend(bytes(packet).slice());
     return this._enqueue(async () => {
-      throwIfAborted(signal); this._requireWriteAccess();
+      throwIfAborted(signal); this._requireReadAccess();
+      if (!this.aprsEnabled) throw new ProtocolError('当前连接不支持 APRS 发送', 'UNKNOWN_DEVICE');
       return this._exchange(body, parseAprsSendReply, { signal, timeoutMs: APRS_SEND_TIMEOUT_MS });
     });
   }

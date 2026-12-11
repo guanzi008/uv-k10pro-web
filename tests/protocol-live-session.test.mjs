@@ -155,6 +155,17 @@ test('APRS device rejection returns the exact result and never retries', async t
   assert.equal(count(transport, LIVE_COMMAND.APRS_SEND), 1); assert.equal(session.connected, true);
 });
 
+test('K10 Pro Apps identifies its actual firmware and enables wired APRS and reads', async t => {
+  const { session, transport } = await connected(t, { firmware: '8.01.F4HWN' });
+  assert.equal(session.identity.firmware, '8.01.F4HWN');
+  assert.equal(session.identity.k10Apps, true);
+  assert.equal(session.writeEnabled, false);
+  assert.equal(session.aprsEnabled, true);
+  assert.equal((await session.readMemory(0, 128)).length, 128);
+  assert.equal((await session.sendAprs(packet)).accepted, true);
+  assert.equal(count(transport, LIVE_COMMAND.APRS_SEND), 1);
+});
+
 test('APRS waits exactly ten seconds, then closes with no automatic retransmission', async t => {
   const { session, transport } = await connected(t, {}, { timeoutMs: 25 }); transport.dropAprs = true;
   assert.equal(APRS_SEND_TIMEOUT_MS, 10000);

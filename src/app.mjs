@@ -85,7 +85,8 @@ function connectionModel() {
   const trustedWorkspace = state.workspace?.mode === 'device' && state.workspace?.sessionId === state.sessionId;
   let reason = state.connectionError || '请先连接并读取 UV-K10 Pro / K8。';
   if (connected) {
-    if (!identity?.versionMatched) reason = '固件版本不匹配或机型未确认：只允许检查，不开放写入。';
+    if (identity?.k10Apps) reason = '已识别 K10 Pro Apps。网页可读取配置，信道写入使用官方 CPS。';
+    else if (!identity?.versionMatched) reason = '固件版本不匹配或机型未确认：只允许检查，不开放写入。';
     else if (identity.passwordValid !== 0 && !identity.authenticated) reason = '设备要求当前密码，请完成正常认证后读取配置。';
     else if (!trustedWorkspace) reason = '已连接；请先读取本次设备配置，导入或演示文件不授予写入权限。';
     else if (state.workspace?.uncertain) reason = '上一次写入结果不确定，请重新读取设备。';
@@ -156,11 +157,11 @@ function liveModel() {
     const definition = SETTINGS_FIELDS.find(field => field.id === id);
     if (definition && ws?.has(definition.offset, definition.length)) defaults[key] = readSetting(ws.data, id);
   }
-  return { canOperate: Boolean(session?.writeEnabled), canLocate: Boolean(navigator.geolocation && globalThis.isSecureContext),
+  return { canOperate: Boolean(session?.aprsEnabled), canLocate: Boolean(navigator.geolocation && globalThis.isSecureContext),
     preview: state.aprsPreview, events: state.liveEvents.slice(), defaults,
     previewForCurrentSession: Boolean(state.aprsPreview && state.aprsPreview.sessionId === state.sessionId && state.sessionId),
     lastLocationSync: state.lastLocationSync,
-    reason: session?.writeEnabled ? '已完成目标型号和访问状态核对。实时指令独立于配置差分提交。' : '连接已确认型号的 UV-K10 Pro 并完成正常认证后，才能发送或同步位置。' };
+    reason: session?.aprsEnabled ? '已完成目标型号和访问状态核对。实时指令独立于配置差分提交。' : '连接已确认型号的 UV-K10 Pro 并完成正常认证后，才能发送或同步位置。' };
 }
 
 function aprsInput(values) {
@@ -663,7 +664,7 @@ async function action(type, payload = {}) {
       }
       case 'send-aprs': {
         const session = needSession(), preview = state.aprsPreview;
-        if (!preview || payload.previewId !== preview.id || preview.sessionId !== state.sessionId || !session.writeEnabled)
+        if (!preview || payload.previewId !== preview.id || preview.sessionId !== state.sessionId || !session.aprsEnabled)
           throw new Error('请在本次已认证连接中重新生成 APRS 预览。');
         const prepared = prepareAprsMessage(aprsInput(payload.values));
         if (prepared.packetHex !== preview.packetHex) throw new Error('消息已变化，请重新预览后再发送。');
